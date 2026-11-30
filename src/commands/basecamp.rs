@@ -764,6 +764,7 @@ fn cmd_basecamp_launch(
     }
 
     let mut env = launch_env(&profile_dir, &profile, &runtime_dir);
+    pin_wayland_display(&mut env, |k| std::env::var_os(k));
     // Layer scaffold.toml-declared launch env on top of the scaffold-owned
     // base (#163): [basecamp.env_append] path joins, then the per-profile
     // env_file, then [basecamp.env] globals, then
@@ -1054,6 +1055,45 @@ fn launch_env(
     env.insert("XDG_RUNTIME_DIR".into(), runtime_dir.as_os_str().to_owned());
     env.insert("LOGOS_PROFILE".into(), profile_name.into());
     env
+}
+
+/// Keep a relative `WAYLAND_DISPLAY` pointing at the caller's compositor (#345).
+///
+/// Compositors export `WAYLAND_DISPLAY` as a bare socket name (`wayland-0`),
+/// which libwayland resolves against `XDG_RUNTIME_DIR`. [`launch_env`]
+/// replaces `XDG_RUNTIME_DIR` with the private per-profile runtime dir, where
+/// no compositor socket exists, so the child failed with
+/// `Failed to create wl_display` — and basecamp's launcher forces
+/// `QT_QPA_PLATFORM=wayland` whenever `WAYLAND_DISPLAY` is set, so Qt never
+/// fell back to X11. Rewriting the name to `<inherited XDG_RUNTIME_DIR>/<name>`
+/// reaches the compositor while keeping the private runtime dir (and its #89
+/// socket separation).
+///
+/// Leaves the env alone when `WAYLAND_DISPLAY` is unset, empty or already
+/// absolute, or when the inherited `XDG_RUNTIME_DIR` is not an absolute path
+/// (libwayland could not have resolved the name either). Runs before
+/// [`apply_launch_env_overrides`], so a `WAYLAND_DISPLAY` declared in
+/// `scaffold.toml` still wins verbatim. `inherited` is injected for tests.
+fn pin_wayland_display(
+    env: &mut BTreeMap<String, OsString>,
+    inherited: impl Fn(&str) -> Option<OsString>,
+) {
+    let Some(display) = inherited("WAYLAND_DISPLAY").filter(|d| !d.is_empty()) else {
+        return;
+    };
+    if Path::new(&display).is_absolute() {
+        return;
+    }
+    let Some(runtime) = inherited("XDG_RUNTIME_DIR").map(PathBuf::from) else {
+        return;
+    };
+    if !runtime.is_absolute() {
+        return;
+    }
+    env.insert(
+        "WAYLAND_DISPLAY".into(),
+        runtime.join(display).into_os_string(),
+    );
 }
 
 /// Ensure basecamp's data-tree override ([`BASECAMP_MODULE_ROOT_ENV_VAR_USER_DIR`])
@@ -5702,6 +5742,105 @@ mod tests {
         assert_eq!(
             env.get("XDG_RUNTIME_DIR").unwrap(),
             &OsString::from("/tmp/lgs-alice")
+        );
+    }
+
+    fn inherited_from(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
+        let vars: Vec<(String, String)> = vars
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |k| {
+            vars.iter()
+                .find(|(name, _)| name == k)
+                .map(|(_, v)| OsString::from(v))
+        }
+    }
+
+    #[test]
+    fn wayland_display_relative_name_is_pinned_to_inherited_runtime_dir() {
+        // #345: launch swaps XDG_RUNTIME_DIR for the private profile dir, so a
+        // bare `wayland-0` would resolve to /tmp/lgs-…/wayland-0 and fail.
+        let mut env = launch_env(
+            Path::new("/p/alice"),
+            "alice",
+            Path::new("/tmp/lgs-t-alice"),
+        );
+        pin_wayland_display(
+            &mut env,
+            inherited_from(&[
+                ("WAYLAND_DISPLAY", "wayland-0"),
+                ("XDG_RUNTIME_DIR", "/run/user/1000"),
+            ]),
+        );
+        assert_eq!(
+            env.get("WAYLAND_DISPLAY").unwrap(),
+            &OsString::from("/run/user/1000/wayland-0")
+        );
+        // The private runtime dir itself is untouched (#89).
+        assert_eq!(
+            env.get("XDG_RUNTIME_DIR").unwrap(),
+            &OsString::from("/tmp/lgs-t-alice")
+        );
+    }
+
+    #[test]
+    fn wayland_display_left_alone_when_absolute_unset_or_unresolvable() {
+        let cases: &[&[(&str, &str)]] = &[
+            // X11 session: nothing to pin, and nothing must be invented.
+            &[("XDG_RUNTIME_DIR", "/run/user/1000")],
+            &[
+                ("WAYLAND_DISPLAY", ""),
+                ("XDG_RUNTIME_DIR", "/run/user/1000"),
+            ],
+            // Already absolute: libwayland ignores XDG_RUNTIME_DIR for it.
+            &[
+                ("WAYLAND_DISPLAY", "/run/user/1000/wayland-1"),
+                ("XDG_RUNTIME_DIR", "/run/user/1000"),
+            ],
+            // No usable inherited runtime dir: the name never resolved.
+            &[("WAYLAND_DISPLAY", "wayland-0")],
+            &[
+                ("WAYLAND_DISPLAY", "wayland-0"),
+                ("XDG_RUNTIME_DIR", "run/user"),
+            ],
+        ];
+        for vars in cases {
+            let mut env = launch_env(Path::new("/p/a"), "a", Path::new("/tmp/lgs-t-a"));
+            pin_wayland_display(&mut env, inherited_from(vars));
+            assert!(
+                !env.contains_key("WAYLAND_DISPLAY"),
+                "expected no WAYLAND_DISPLAY export for {vars:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wayland_display_declared_in_scaffold_toml_wins_over_the_pin() {
+        let mut cfg = BasecampConfig::default();
+        cfg.profiles.insert(
+            "alice".into(),
+            crate::model::BasecampProfile {
+                env: [("WAYLAND_DISPLAY".to_string(), "wayland-9".to_string())]
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            },
+        );
+        let inherited = inherited_from(&[
+            ("WAYLAND_DISPLAY", "wayland-0"),
+            ("XDG_RUNTIME_DIR", "/run/user/1000"),
+        ]);
+        let mut env = launch_env(
+            Path::new("/p/alice"),
+            "alice",
+            Path::new("/tmp/lgs-t-alice"),
+        );
+        pin_wayland_display(&mut env, &inherited);
+        apply_launch_env_overrides(&mut env, &cfg, "alice", &BTreeMap::new(), &inherited);
+        assert_eq!(
+            env.get("WAYLAND_DISPLAY").unwrap(),
+            &OsString::from("wayland-9")
         );
     }
 
