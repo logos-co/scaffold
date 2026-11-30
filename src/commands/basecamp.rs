@@ -764,6 +764,7 @@ fn cmd_basecamp_launch(
     }
 
     let mut env = launch_env(&profile_dir, &profile, &runtime_dir);
+    pin_wayland_display(&mut env, |k| std::env::var_os(k));
     // Layer scaffold.toml-declared launch env on top of the scaffold-owned
     // base (#163): [basecamp.env_append] path joins, then the per-profile
     // env_file, then [basecamp.env] globals, then
@@ -1054,6 +1055,32 @@ fn launch_env(
     env.insert("XDG_RUNTIME_DIR".into(), runtime_dir.as_os_str().to_owned());
     env.insert("LOGOS_PROFILE".into(), profile_name.into());
     env
+}
+
+/// libwayland resolves a bare `WAYLAND_DISPLAY` (`wayland-0`) against
+/// `XDG_RUNTIME_DIR`, which [`launch_env`] replaces with the private runtime
+/// dir. Pin it to the caller's runtime dir so basecamp still reaches the
+/// compositor (#345).
+fn pin_wayland_display(
+    env: &mut BTreeMap<String, OsString>,
+    inherited: impl Fn(&str) -> Option<OsString>,
+) {
+    let Some(display) = inherited("WAYLAND_DISPLAY").filter(|d| !d.is_empty()) else {
+        return;
+    };
+    if Path::new(&display).is_absolute() {
+        return;
+    }
+    let Some(runtime) = inherited("XDG_RUNTIME_DIR").map(PathBuf::from) else {
+        return;
+    };
+    if !runtime.is_absolute() {
+        return;
+    }
+    env.insert(
+        "WAYLAND_DISPLAY".into(),
+        runtime.join(display).into_os_string(),
+    );
 }
 
 /// Ensure basecamp's data-tree override ([`BASECAMP_MODULE_ROOT_ENV_VAR_USER_DIR`])
@@ -5702,6 +5729,99 @@ mod tests {
         assert_eq!(
             env.get("XDG_RUNTIME_DIR").unwrap(),
             &OsString::from("/tmp/lgs-alice")
+        );
+    }
+
+    fn inherited_from(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
+        let vars: Vec<(String, String)> = vars
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |k| {
+            vars.iter()
+                .find(|(name, _)| name == k)
+                .map(|(_, v)| OsString::from(v))
+        }
+    }
+
+    #[test]
+    fn wayland_display_relative_name_is_pinned_to_inherited_runtime_dir() {
+        let mut env = launch_env(
+            Path::new("/p/alice"),
+            "alice",
+            Path::new("/tmp/lgs-t-alice"),
+        );
+        pin_wayland_display(
+            &mut env,
+            inherited_from(&[
+                ("WAYLAND_DISPLAY", "wayland-0"),
+                ("XDG_RUNTIME_DIR", "/run/user/1000"),
+            ]),
+        );
+        assert_eq!(
+            env.get("WAYLAND_DISPLAY").unwrap(),
+            &OsString::from("/run/user/1000/wayland-0")
+        );
+        assert_eq!(
+            env.get("XDG_RUNTIME_DIR").unwrap(),
+            &OsString::from("/tmp/lgs-t-alice")
+        );
+    }
+
+    #[test]
+    fn wayland_display_left_alone_when_absolute_unset_or_unresolvable() {
+        let cases: &[&[(&str, &str)]] = &[
+            &[("XDG_RUNTIME_DIR", "/run/user/1000")],
+            &[
+                ("WAYLAND_DISPLAY", ""),
+                ("XDG_RUNTIME_DIR", "/run/user/1000"),
+            ],
+            &[
+                ("WAYLAND_DISPLAY", "/run/user/1000/wayland-1"),
+                ("XDG_RUNTIME_DIR", "/run/user/1000"),
+            ],
+            &[("WAYLAND_DISPLAY", "wayland-0")],
+            &[
+                ("WAYLAND_DISPLAY", "wayland-0"),
+                ("XDG_RUNTIME_DIR", "run/user"),
+            ],
+        ];
+        for vars in cases {
+            let mut env = launch_env(Path::new("/p/a"), "a", Path::new("/tmp/lgs-t-a"));
+            pin_wayland_display(&mut env, inherited_from(vars));
+            assert!(
+                !env.contains_key("WAYLAND_DISPLAY"),
+                "expected no WAYLAND_DISPLAY export for {vars:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wayland_display_declared_in_scaffold_toml_wins_over_the_pin() {
+        let mut cfg = BasecampConfig::default();
+        cfg.profiles.insert(
+            "alice".into(),
+            crate::model::BasecampProfile {
+                env: [("WAYLAND_DISPLAY".to_string(), "wayland-9".to_string())]
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            },
+        );
+        let inherited = inherited_from(&[
+            ("WAYLAND_DISPLAY", "wayland-0"),
+            ("XDG_RUNTIME_DIR", "/run/user/1000"),
+        ]);
+        let mut env = launch_env(
+            Path::new("/p/alice"),
+            "alice",
+            Path::new("/tmp/lgs-t-alice"),
+        );
+        pin_wayland_display(&mut env, &inherited);
+        apply_launch_env_overrides(&mut env, &cfg, "alice", &BTreeMap::new(), &inherited);
+        assert_eq!(
+            env.get("WAYLAND_DISPLAY").unwrap(),
+            &OsString::from("wayland-9")
         );
     }
 
