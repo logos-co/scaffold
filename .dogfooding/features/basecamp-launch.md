@@ -88,7 +88,8 @@ needs a Linux Wayland session; headless, `weston --backend=headless --socket=way
 - Step 3 finds no socket under `.scaffold`, prints `700`, and `install` exits 0.
 - In step 4 basecamp stays up with no `Failed to create wl_display`, and the process env
   shows `WAYLAND_DISPLAY=<your XDG_RUNTIME_DIR>/wayland-1`, `XDG_RUNTIME_DIR=/tmp/lgs-…-alice`
-  and `QT_QPA_PLATFORM=wayland`.
+  and `QT_QPA_PLATFORM=wayland`. Qt prints that error only to a terminal: with `--log-file`
+  or a pipe, the regression shows as basecamp aborting at once with an empty log.
 
 ## BCLAUNCH-002 — Two profiles interact peer to peer
 
