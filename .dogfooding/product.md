@@ -297,8 +297,7 @@ ls "$P"/.scaffold/circuits/pol/verification_key.json
 - **A graphical session for launch.** With `QT_QPA_PLATFORM=xcb` and no reachable X display,
   basecamp 0.3.0 aborts at startup (SIGABRT, empty log, no `launch.state`). In a headless
   container start `Xvfb :<n>` and confirm it with `xdpyinfo` before blaming the launch.
-  BCLAUNCH-001 step 4 also needs a Wayland session: headless, run
-  `weston --backend=headless --socket=wayland-1` with `XDG_RUNTIME_DIR` set to a `0700` dir.
+  For Wayland (BCLAUNCH-001 step 4), headless: `weston --backend=headless --socket=wayland-1`.
   `QT_QPA_PLATFORM=offscreen` starts the app and its modules but cannot be driven. `xdotool`
   and ImageMagick's `import` are enough to open an app tile and screenshot it.
 

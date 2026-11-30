@@ -61,35 +61,31 @@ side by side. Related: [Basecamp modules](basecamp-modules.md),
 reinstalls the captured modules, prints a variant-check summary and then execs basecamp. It
 records `pid=<pid>` in the profile's `launch.state`. The process environment has
 `XDG_{CONFIG,DATA,CACHE}_HOME` under the profile, `HOME=<profile>/home`,
-`LOGOS_PROFILE=alice` and an absolute `LOGOS_USER_DIR` under the profile. In a Wayland
-session whose `WAYLAND_DISPLAY` is a bare name such as `wayland-0`, the child gets the
-absolute socket path under the caller's `XDG_RUNTIME_DIR` instead, so basecamp reaches the
-compositor although its own `XDG_RUNTIME_DIR` is the private runtime dir. The project's UI
+`LOGOS_PROFILE=alice` and an absolute `LOGOS_USER_DIR` under the profile. A bare
+`WAYLAND_DISPLAY` (`wayland-0`) becomes the absolute path under the caller's
+`XDG_RUNTIME_DIR`. The project's UI
 module appears as a sidebar tile, and opening it logs `Module loaded: <dep>` for each core
 dependency. The default runtime dir is outside the project and private (`0700`), so no Unix
 socket ever lands under `.scaffold/`, and `basecamp install` keeps working after a launch.
 
 ### Preconditions
 BCMOD-003 and a graphical session (Xvfb plus `xdotool` is enough when headless). Step 4
-needs a Linux Wayland session; headless, `weston --backend=headless --socket=wayland-1` with
-`XDG_RUNTIME_DIR` set provides one.
+needs a Wayland session (see product.md).
 
 ### Steps
 1. `"$SCAFFOLD_BIN" basecamp launch alice` (keep it running)
 2. `PID=$(sed -n 's/^pid=//p' $PROF/alice/launch.state); tr '\0' '\n' < /proc/$PID/environ | grep -E 'XDG_|LOGOS_|^HOME='`
 3. `find .scaffold -type s; stat -c '%a' /tmp/lgs-*-alice 2>/dev/null || stat -f '%Lp' /tmp/lgs-*-alice; "$SCAFFOLD_BIN" basecamp install; echo "exit=$?"`
-4. Wayland only. Close basecamp, then with a bare `WAYLAND_DISPLAY` (`echo $WAYLAND_DISPLAY`
-   prints e.g. `wayland-1`), run `"$SCAFFOLD_BIN" basecamp launch alice` again and
-   `tr '\0' '\n' < /proc/$(sed -n 's/^pid=//p' $PROF/alice/launch.state)/environ | grep -E '^(WAYLAND_DISPLAY|XDG_RUNTIME_DIR|QT_QPA_PLATFORM)='`
+4. Wayland, with a bare `WAYLAND_DISPLAY`: relaunch alice, then repeat step 2 with
+   `grep -E '^(WAYLAND_DISPLAY|XDG_RUNTIME_DIR)='`
 
 ### Success criteria
 - The window opens with the project modules.
 - Every listed path is inside `$PROF/alice/`, and `LOGOS_DATA_DIR` is not set by scaffold.
 - Step 3 finds no socket under `.scaffold`, prints `700`, and `install` exits 0.
-- In step 4 basecamp stays up with no `Failed to create wl_display`, and the process env
-  shows `WAYLAND_DISPLAY=<your XDG_RUNTIME_DIR>/wayland-1`, `XDG_RUNTIME_DIR=/tmp/lgs-…-alice`
-  and `QT_QPA_PLATFORM=wayland`. Qt prints that error only to a terminal: with `--log-file`
-  or a pipe, the regression shows as basecamp aborting at once with an empty log.
+- In step 4 basecamp stays up, `WAYLAND_DISPLAY` is `<your XDG_RUNTIME_DIR>/<name>` and
+  `XDG_RUNTIME_DIR` is `/tmp/lgs-…-alice`. A failure is an instant abort (`Failed to create
+  wl_display` on a terminal, an empty log otherwise).
 
 ## BCLAUNCH-002 — Two profiles interact peer to peer
 

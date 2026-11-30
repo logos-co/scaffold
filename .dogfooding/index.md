@@ -88,7 +88,7 @@ doubt, rerun more, and always against a real sequencer (see [product.md](product
 | `basecamp setup` (pin sync, lgpm build, seeding, idempotency), `[repos.basecamp.attr]`, `basecamp doctor` | [Basecamp setup](features/basecamp-setup.md) |
 | `[modules]` derivation, dependency resolution, sibling `--override-input`, `basecamp install` | BCMOD-001 to BCMOD-003 |
 | `basecamp paths`, `[basecamp.profiles.*]`, `env_file`, `runtime_dir`, `log_file`, `launch --log-file` | BCLAUNCH-001, BCLAUNCH-005, BCLAUNCH-006, BCLAUNCH-007 |
-| `basecamp launch` (kill and scrub, XDG isolation, exported env, the Wayland display), profile-name validation, path bounds, the empty-`[modules]` guard | BCLAUNCH-001 to BCLAUNCH-003, BCLAUNCH-007 |
+| `basecamp launch` (kill and scrub, XDG isolation, exported env, `WAYLAND_DISPLAY`), profile-name validation, path bounds, the empty-`[modules]` guard | BCLAUNCH-001 to BCLAUNCH-003, BCLAUNCH-007 |
 | `basecamp build`, `build-portable`, variants, `--module` | BCMOD-005 |
 | `basecamp run`, `develop`, `standalone_app` | BCMOD-007 |
 | `resolve_basecamp_binary`, `basecamp_comm_candidates`, `lgpm_install_hint` | BCSETUP-001, BCSETUP-007, BCLAUNCH-003. These fail silently: a wrong entry point starts an app with no Qt environment, and an unmatched process name skips the kill |
