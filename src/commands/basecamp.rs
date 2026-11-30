@@ -1057,23 +1057,10 @@ fn launch_env(
     env
 }
 
-/// Keep a relative `WAYLAND_DISPLAY` pointing at the caller's compositor (#345).
-///
-/// Compositors export `WAYLAND_DISPLAY` as a bare socket name (`wayland-0`),
-/// which libwayland resolves against `XDG_RUNTIME_DIR`. [`launch_env`]
-/// replaces `XDG_RUNTIME_DIR` with the private per-profile runtime dir, where
-/// no compositor socket exists, so the child failed with
-/// `Failed to create wl_display` — and basecamp's launcher forces
-/// `QT_QPA_PLATFORM=wayland` whenever `WAYLAND_DISPLAY` is set, so Qt never
-/// fell back to X11. Rewriting the name to `<inherited XDG_RUNTIME_DIR>/<name>`
-/// reaches the compositor while keeping the private runtime dir (and its #89
-/// socket separation).
-///
-/// Leaves the env alone when `WAYLAND_DISPLAY` is unset, empty or already
-/// absolute, or when the inherited `XDG_RUNTIME_DIR` is not an absolute path
-/// (libwayland could not have resolved the name either). Runs before
-/// [`apply_launch_env_overrides`], so a `WAYLAND_DISPLAY` declared in
-/// `scaffold.toml` still wins verbatim. `inherited` is injected for tests.
+/// libwayland resolves a bare `WAYLAND_DISPLAY` (`wayland-0`) against
+/// `XDG_RUNTIME_DIR`, which [`launch_env`] replaces with the private runtime
+/// dir. Pin it to the caller's runtime dir so basecamp still reaches the
+/// compositor (#345).
 fn pin_wayland_display(
     env: &mut BTreeMap<String, OsString>,
     inherited: impl Fn(&str) -> Option<OsString>,
@@ -5759,8 +5746,6 @@ mod tests {
 
     #[test]
     fn wayland_display_relative_name_is_pinned_to_inherited_runtime_dir() {
-        // #345: launch swaps XDG_RUNTIME_DIR for the private profile dir, so a
-        // bare `wayland-0` would resolve to /tmp/lgs-…/wayland-0 and fail.
         let mut env = launch_env(
             Path::new("/p/alice"),
             "alice",
@@ -5777,7 +5762,6 @@ mod tests {
             env.get("WAYLAND_DISPLAY").unwrap(),
             &OsString::from("/run/user/1000/wayland-0")
         );
-        // The private runtime dir itself is untouched (#89).
         assert_eq!(
             env.get("XDG_RUNTIME_DIR").unwrap(),
             &OsString::from("/tmp/lgs-t-alice")
@@ -5787,18 +5771,15 @@ mod tests {
     #[test]
     fn wayland_display_left_alone_when_absolute_unset_or_unresolvable() {
         let cases: &[&[(&str, &str)]] = &[
-            // X11 session: nothing to pin, and nothing must be invented.
             &[("XDG_RUNTIME_DIR", "/run/user/1000")],
             &[
                 ("WAYLAND_DISPLAY", ""),
                 ("XDG_RUNTIME_DIR", "/run/user/1000"),
             ],
-            // Already absolute: libwayland ignores XDG_RUNTIME_DIR for it.
             &[
                 ("WAYLAND_DISPLAY", "/run/user/1000/wayland-1"),
                 ("XDG_RUNTIME_DIR", "/run/user/1000"),
             ],
-            // No usable inherited runtime dir: the name never resolved.
             &[("WAYLAND_DISPLAY", "wayland-0")],
             &[
                 ("WAYLAND_DISPLAY", "wayland-0"),
