@@ -223,10 +223,13 @@ aarch64-linux  = "bin-appimage"
 | `XDG_DATA_HOME` | `<profile-dir>/xdg-data` | always |
 | `XDG_CACHE_HOME` | `<profile-dir>/xdg-cache` | always |
 | `HOME` | `<profile-dir>/home` — kept across launches, like `xdg-config`. For modules that ignore XDG: the storage module keeps its config, data and node key in `$HOME/.logos_storage`, so without this every profile shared one storage identity with each other and with your own basecamp. | always |
-| `TMPDIR` | the resolved `runtime_dir`, else `<profile-dir>/xdg-tmp` | always |
-| `XDG_RUNTIME_DIR` | the resolved `runtime_dir` | only when one resolves — a configured `runtime_dir`, or the `/tmp/lgs-<profile>` macOS default |
+| `TMPDIR` | the resolved `runtime_dir` (see below) | always |
+| `XDG_RUNTIME_DIR` | the resolved `runtime_dir` | always |
+| `WAYLAND_DISPLAY` | `<inherited XDG_RUNTIME_DIR>/<inherited WAYLAND_DISPLAY>` — the compositor socket as an absolute path | only when the inherited `WAYLAND_DISPLAY` is a bare name (such as `wayland-0`) and the inherited `XDG_RUNTIME_DIR` is absolute |
 | `LOGOS_PROFILE` | the profile name | always |
 | `LOGOS_USER_DIR` | `<profile-dir>/xdg-data/Logos/LogosBasecamp[Dev]` — basecamp's base directory for this profile | always |
+
+`WAYLAND_DISPLAY` is rewritten because of `XDG_RUNTIME_DIR`. Compositors export a bare socket name, and libwayland resolves it against `XDG_RUNTIME_DIR`. Once `launch` points that variable at the private runtime dir, a bare name would refer to a socket that does not exist there. Basecamp's launcher forces `QT_QPA_PLATFORM=wayland` whenever `WAYLAND_DISPLAY` is set, so the app would exit with `Failed to create wl_display` instead of falling back to X11. An absolute `WAYLAND_DISPLAY` is passed through unchanged, and on X11 nothing is set. A `WAYLAND_DISPLAY` declared in `[basecamp.env]` or a profile's `env` still wins, taken as-is.
 
 Module-owned port-override variables are not in this list: no module has published a name yet, so scaffold exports none.
 
@@ -242,11 +245,10 @@ When a module loads, liblogos opens a Unix-domain socket (a `QLocalServer` named
 [SubprocessContainer] Unix socket path too long (122 >= 104)
 ```
 
-the in-profile runtime root `…/.scaffold/basecamp/profiles/<profile>/xdg-tmp` is long: for a typical project path plus the `logos_token_<module>` socket name it easily blows the 104-byte budget. To avoid that, `launch` resolves `runtime_dir` with this precedence, exporting a resolved value as both `TMPDIR` and `XDG_RUNTIME_DIR`:
+A runtime root inside the profile (`…/.scaffold/basecamp/profiles/<profile>/xdg-tmp`) would be long: for a typical project path plus the `logos_token_<module>` socket name it easily blows the 104-byte budget (108 bytes on Linux). It would also leave a live socket inside the project's flake tree, which `nix build path:<root>#lgx` refuses to copy. So `launch` resolves `runtime_dir` with this precedence on every host, exporting it as both `TMPDIR` and `XDG_RUNTIME_DIR`:
 
 1. **`[basecamp.profiles.<name>].runtime_dir`** if set (project-relative paths are joined to the project root).
-2. **`/tmp/lgs-<profile>`** — the automatic default on macOS (short, well under the budget).
-3. The in-profile `xdg-tmp` on Linux, whose `sun_path` budget is 108 bytes — four more than macOS, so a deep project root can overflow there too; set `runtime_dir` explicitly if you hit it. Nothing resolves in this case, so `TMPDIR` points at `xdg-tmp` and `launch` exports no `XDG_RUNTIME_DIR` of its own (matching the table above) — the child still inherits whatever ambient value the shell had, since `launch` clears nothing.
+2. **`/tmp/lgs-<project-hash>-<profile>`** otherwise — short, outside the project, and distinct per project and per profile. `launch` creates it `0700`.
 
 If you override `runtime_dir` on macOS, keep it short (a `/tmp/…` root is safest) — a deep or project-relative path can still exceed 104 bytes once the socket name is appended.
 
@@ -259,4 +261,4 @@ If you override `runtime_dir` on macOS, keep it short (a `/tmp/…` root is safe
 - [ ] Sibling sub-flake URLs use the `path:../<sibling-dir>` form, declared on a single `<name>.url = "…"` line (not split across multiple lines inside a nested attrset — parser limitation).
 - [ ] Transitive `logos-module-builder` references are unified with a `follows` onto the top-level pin (see "Transitive inputs must `follows` …" above).
 - [ ] No project relies on `lgx-portable` as the only output without passing `--flake` explicitly.
-- [ ] On macOS, the per-profile `runtime_dir` stays short enough that `<runtime_dir>/logos_token_<module>_<pid>` fits the 104-byte `sun_path` budget (the `/tmp/lgs-<profile>` default does; a custom override must too).
+- [ ] On macOS, the per-profile `runtime_dir` stays short enough that `<runtime_dir>/logos_token_<module>_<pid>` fits the 104-byte `sun_path` budget (the `/tmp/lgs-<project-hash>-<profile>` default does; a custom override must too).
