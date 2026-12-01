@@ -37,7 +37,7 @@ retired: [BCSETUP-003, BCSETUP-005, BCSETUP-008]
 
 `basecamp setup` is opt-in. It builds the pinned basecamp app and `lgpm` with Nix
 (`[repos.basecamp]` and `[repos.lgpm]`, both `build = "nix-flake"`) and seeds the `alice`
-and `bob` profiles under `.scaffold/basecamp/profiles/`. Scaffold supports basecamp 0.3.0
+and `bob` profiles under `.scaffold/basecamp/profiles/`. Scaffold supports basecamp 0.4.0-rc.3
 only, and the basecamp and lgpm pins move as one set. Related:
 [Basecamp modules](basecamp-modules.md), [Basecamp launch](basecamp-launch.md).
 
@@ -57,8 +57,9 @@ via Nix, logging to `.scaffold/logs/<ts>-setup-*.log`, seeds
 `[repos.basecamp.attr]` map selects the host's attr and survives re-serialization. Nothing
 lands on `PATH`, and nothing is written to the global `~/.local/share/Logos` or
 `~/Library/Application Support/Logos`. Basecamp's bundled modules stay inside its nix output
-(`modules/`: `capability_module`, `modules_state`, `package_downloader`, `package_manager`;
-`plugins/`: `package_manager_ui` and the manifest-less `main_ui`). They are never copied into
+(`modules/`: `capability_module`, `intents_module`, `modules_state`, `package_downloader`,
+`package_manager`, `storage_module`; `plugins/`: `app_manager_ui`, `package_manager_ui` and the
+manifest-less `main_ui`). They are never copied into
 a profile, so a freshly seeded profile's `modules_dir` is empty.
 
 The entry point scaffold execs for the dev `#app` attr is `bin/LogosBasecamp`, a shell
@@ -67,9 +68,9 @@ launcher that sets the Qt paths and then execs the hidden `bin/.LogosBasecamp`. 
 binary run directly does not.
 
 ### Preconditions
-Nix with flakes and the GitHub probe from product.md printing `200`. About 5 GB of free RAM,
+Nix with flakes and the GitHub probe from product.md printing `200`. About 10 GB of free RAM,
 or the CI-build route from product.md (record which). A module project (`$MODULE_PROJECT`)
-built with `logos-module-builder` 0.3.0; run `"$SCAFFOLD_BIN" init` there if it has no
+built with `logos-module-builder` 0.3.3; run `"$SCAFFOLD_BIN" init` there if it has no
 `scaffold.toml`.
 
 ### Steps
@@ -105,7 +106,7 @@ Right after setup (before any modules are captured), `basecamp doctor` shows fou
 `basecamp pin set` row that passes on default pins and warns only when exactly one of the
 pair is at the default. A project pinned away from both defaults (to revs that are not
 retired defaults either) also passes, with the note `both pinned away from the scaffold
-defaults (scaffold supports basecamp 0.3.0)`. `--json` carries the same checks.
+defaults (scaffold supports basecamp 0.4.0-rc.3)`. `--json` carries the same checks.
 
 ### Preconditions
 BCSETUP-001. Back up `scaffold.toml` for step 3.
@@ -114,7 +115,7 @@ BCSETUP-001. Back up `scaffold.toml` for step 3.
 1. `time "$SCAFFOLD_BIN" basecamp setup`
 2. `"$SCAFFOLD_BIN" basecamp doctor; "$SCAFFOLD_BIN" basecamp doctor --json | jq -e .checks > /dev/null`
 3. Set `[repos.basecamp].pin` and `[repos.lgpm].pin` to two other commit SHAs (neither the
-   defaults nor the retired 0.2.3 pair), run
+   defaults nor a retired pair), run
    `"$SCAFFOLD_BIN" basecamp doctor --json | jq '.checks[] | select(.name == "basecamp pin set")'`,
    and restore `scaffold.toml`.
 
@@ -128,11 +129,14 @@ BCSETUP-001. Back up `scaffold.toml` for step 3.
 ## BCSETUP-004 — Pin changes - retired defaults move forward, unsynced edits are refused
 
 ### Expected
-With the previous default set in `scaffold.toml` (basecamp 0.2.3:
-`[repos.basecamp].pin = "aa237766baf61404e12da86b7303cb41065464c9"`, `[repos.lgpm].pin =
-"202af6fa0f0f4493bc59c8a609dff9326f78a18d"`), `basecamp doctor` warns `basecamp 0.2.3, a
-retired scaffold default; scaffold supports basecamp 0.3.0 only`. `basecamp setup` then
-prints one rewrite line per pin, rewrites both and leaves doctor green. It also upgrades the
+With the previous default set in `scaffold.toml` (basecamp 0.3.0:
+`[repos.basecamp].pin = "bbe5da0e038ef19095690f4164a8ddaab0915821"`, `[repos.lgpm].pin =
+"d3af2972f51d9c542537d80d60ad8d20282ddcd1"`), `basecamp doctor` warns `basecamp 0.3.0, a
+retired scaffold default; scaffold supports basecamp 0.4.0-rc.3 only`. `basecamp setup` then
+prints one rewrite line per pin, rewrites both and leaves doctor green. A captured
+`[modules.delivery_module]` still at the 0.3.0-era default
+(`…/logos-delivery-module/f8ad93e9dad006641c5b26e2626fc43b2756853c#lgx`) is rewritten to the
+current default in the same run, with its own rewrite line. It also upgrades the
 pair when one half is retired and the other is empty or at the current default. Only a
 retired basecamp pin next to a hand-picked lgpm pin is left alone, with doctor telling you
 to set both by hand.
@@ -161,7 +165,8 @@ BCSETUP-001. Back up `scaffold.toml` and `.scaffold/state/basecamp.state`; resto
 - Step 1: `install` exits non-zero with the `lgpm was set up for pin` message, and doctor
   shows `lgpm build pin`. Step 2 prints no `build pin` row.
 - Step 3 changes neither pin, and the remediation names both.
-- Step 4: doctor warns about the retired default; `setup` prints two `-> ` rewrite lines,
+- Step 4: doctor warns about the retired default; `setup` prints two `-> ` rewrite lines
+  (three with the old `delivery_module` capture),
   `scaffold.toml` holds the current default pins, and the state file has an `lgpm_pin=` line
   again.
 
@@ -204,13 +209,14 @@ that `basecamp install` turns into hints carry these exact strings:
 |---|---|---|
 | `hashes` stripped, current lgpm | `Package validation failed: Missing content hashes in manifest` | rebuild with current module tooling |
 | dev `.lgx`, portable lgpm | `Package does not contain variant for platform: …` | variant mismatch |
+| portable `.lgx`, dev lgpm | `This is a dev build, which installs only '-dev' variants; …` (after the `has no variant matching this platform` warning) | variant mismatch |
 | 0.3.x UI package with an icon, retired lgpm `202af6fa0f0f4493bc59c8a609dff9326f78a18d` | `Package validation failed: Forbidden root entry: assets` | pin set (`… built by newer module tooling than the installer …`) |
 | `"name": ""`, current lgpm | `Package validation failed: Manifest: 'name' field is empty` | none: raw lgpm stderr |
 
 ### Preconditions
 Nix with GitHub access. A core module project (`$MODULE_PROJECT`) and a UI module with an
 icon (`$UI_PROJECT`): `templates/minimal-module` and `templates/ui-qml` of
-`logos-module-builder` 0.3.0, set up as "Basecamp environment" in product.md describes.
+`logos-module-builder` 0.3.3, set up as "Basecamp environment" in product.md describes.
 
 ### Steps
 1. Build both lgpm attrs and the `.lgx`, inspect it, and install it for real:
@@ -230,6 +236,7 @@ icon (`$UI_PROJECT`): `templates/minimal-module` and `templates/ui-qml` of
    inst /tmp/lgpm-portable /tmp/mod-lgx/*.lgx
    (cd "$X" && cp manifest.json /tmp/manifest.orig && jq 'del(.hashes)' /tmp/manifest.orig > manifest.json && tar czf /tmp/nohash.lgx manifest.json variants); inst /tmp/lgpm-dev /tmp/nohash.lgx
    (cd "$X" && jq '.name=""' /tmp/manifest.orig > manifest.json && tar czf /tmp/noname.lgx manifest.json variants); inst /tmp/lgpm-dev /tmp/noname.lgx
+   nix build .#lgx-portable --out-link /tmp/mod-lgx-portable && inst /tmp/lgpm-dev /tmp/mod-lgx-portable/*.lgx
    ```
 3. `nix build github:logos-co/logos-package-manager/202af6fa0f0f4493bc59c8a609dff9326f78a18d#cli --out-link /tmp/lgpm-old`,
    build the UI module (`cd "$UI_PROJECT" && nix build .#lgx --out-link /tmp/ui-lgx`), then
@@ -238,8 +245,8 @@ icon (`$UI_PROJECT`): `templates/minimal-module` and `templates/ui-qml` of
 ### Success criteria
 - Step 1: both lgpm attrs build, `hashes.root` and `name` are non-empty, a `<host>-dev`
   variant exists, and the install prints `Installed to:` with `exit=0`.
-- Step 2 fails three times, in order, with the variant, content-hash and empty-name strings
-  from the table.
+- Step 2 fails four times, in order, with the portable-lgpm variant, content-hash,
+  empty-name and dev-build strings from the table.
 - Step 3: the retired lgpm fails with `Forbidden root entry: assets`; the current one
   installs the same package.
 
