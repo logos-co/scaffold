@@ -42,7 +42,7 @@ A flake that exposes only `#lgx-portable` and not `#lgx` fails the regular insta
 | `lgs basecamp develop <module> [--dev-shell ATTR]` | Enter the captured module's Nix dev shell, using the default shell unless an attribute is supplied. |
 | `lgs basecamp build [--variant lgx\|lgx-portable\|all] [--module NAME]` | Build captured project modules without installing them. Defaults to both variants and writes load-ordered symlinks under `.scaffold/basecamp/lgx/` and `.scaffold/basecamp/portable/`. |
 | `lgs basecamp build-portable [--module NAME]` | Back-compatible alias for `build --variant lgx-portable`; builds project entries in dependency order and writes `.scaffold/basecamp/portable/<NN>-<module_name>.lgx`. |
-| `lgs basecamp run <module> [--host standalone]` | Run a captured module's standalone flake app with `nix run`; `standalone` is the only host and the default. |
+| `lgs basecamp run <module> [--host standalone]` | Run a captured module's standalone flake app with `nix run`; `standalone` is the only host and the default. Exports `LOGOS_BASECAMP` (the pinned basecamp) unless set, so a UI module whose `nix run` opens basecamp's standalone mode uses the project's release. |
 | `lgs basecamp doctor [--json]` | Basecamp-specific health: basecamp/`lgpm` pin set, captured-modules summary, manifest variant check per profile, drift between `[modules]` and on-disk profile state. |
 | `lgs basecamp paths <profile> [--json]` | Print the resolved profile path manifest without invoking Nix or mutating state. |
 | `lgs basecamp docs` | Print `docs/basecamp-module-requirements.md` (embedded at compile time). Runs **outside** a scaffold project too — useful for retrieving the contract before `lgs init`. |

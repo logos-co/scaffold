@@ -1421,11 +1421,57 @@ fn cmd_basecamp_run(project: Project, module: String, host: Option<String>) -> D
                 .arg("run")
                 .arg(&target)
                 .args(sibling_override_args(&project, entry, &target));
+            // A UI module's `nix run` (logos-module-builder after 0.3.3) opens
+            // it in basecamp's standalone mode via
+            // `nix run ${LOGOS_BASECAMP:-github:logos-co/logos-basecamp}#dev`,
+            // i.e. basecamp `master` unless told otherwise. Point it at the
+            // project's pinned basecamp so `run` and `launch` exercise the
+            // same release. A caller's own LOGOS_BASECAMP wins; flakes that
+            // never read it are unaffected.
+            if std::env::var_os(LOGOS_BASECAMP_ENV_VAR).is_none() {
+                let basecamp = pinned_basecamp_flake(project.config.basecamp_repo.as_ref());
+                println!("  {LOGOS_BASECAMP_ENV_VAR}={basecamp} (the project's pinned basecamp)");
+                cmd.env(LOGOS_BASECAMP_ENV_VAR, basecamp);
+            }
             let err = cmd.exec();
             // exec() only returns on failure.
             bail!("failed to exec `nix run {target}`: {err}");
         }
         other => bail!("unknown --host `{other}`; expected `standalone`"),
+    }
+}
+
+/// Env var logos-module-builder's standalone launcher reads for the basecamp
+/// flake whose `#dev` app it runs (`lib/mkBasecampApp.nix`).
+const LOGOS_BASECAMP_ENV_VAR: &str = "LOGOS_BASECAMP";
+
+/// The project's pinned basecamp as a flake ref without an output, for
+/// [`LOGOS_BASECAMP_ENV_VAR`]. `[repos.basecamp].source` is a git URL (it is
+/// what `setup` clones), so a URL source becomes `git+<url>?rev=<pin>` (or
+/// `?ref=` for a branch or tag); anything else is taken to be a flake ref
+/// already and gets `/<pin>`. Unset fields fall back to scaffold's defaults,
+/// as in `setup`.
+fn pinned_basecamp_flake(repo: Option<&RepoRef>) -> String {
+    let source = repo
+        .map(|r| r.source.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(BASECAMP_SOURCE);
+    let pin = repo
+        .map(|r| r.pin.as_str())
+        .filter(|p| !p.is_empty())
+        .unwrap_or(DEFAULT_BASECAMP_PIN);
+    let is_url = ["https://", "http://", "ssh://", "file://"]
+        .iter()
+        .any(|scheme| source.starts_with(scheme));
+    if is_url {
+        let key = if is_commit_sha(pin) { "rev" } else { "ref" };
+        format!("git+{source}?{key}={pin}")
+    } else if source.starts_with("git+") {
+        let key = if is_commit_sha(pin) { "rev" } else { "ref" };
+        let sep = if source.contains('?') { '&' } else { '?' };
+        format!("{source}{sep}{key}={pin}")
+    } else {
+        format!("{source}/{pin}")
     }
 }
 
@@ -4936,6 +4982,32 @@ mod tests {
         )
         .expect("an existing result for an immutable pin must be reused");
         assert_eq!(bin, out_dir.join("app-result/bin/LogosBasecamp"));
+    }
+
+    #[test]
+    fn pinned_basecamp_flake_follows_the_project_pin() {
+        assert_eq!(
+            pinned_basecamp_flake(None),
+            format!("git+{BASECAMP_SOURCE}?rev={DEFAULT_BASECAMP_PIN}")
+        );
+        let mut repo = default_basecamp_repo("0.4.0-rc.3");
+        assert_eq!(
+            pinned_basecamp_flake(Some(&repo)),
+            format!("git+{BASECAMP_SOURCE}?ref=0.4.0-rc.3")
+        );
+        repo.source = "github:someone/logos-basecamp".to_string();
+        repo.pin = DEFAULT_BASECAMP_PIN.to_string();
+        assert_eq!(
+            pinned_basecamp_flake(Some(&repo)),
+            format!("github:someone/logos-basecamp/{DEFAULT_BASECAMP_PIN}")
+        );
+        repo.source = String::new();
+        repo.pin = String::new();
+        assert_eq!(
+            pinned_basecamp_flake(Some(&repo)),
+            pinned_basecamp_flake(None),
+            "blank fields fall back to the defaults, as in setup"
+        );
     }
 
     #[test]
