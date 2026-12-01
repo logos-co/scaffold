@@ -258,18 +258,20 @@ ls "$P"/.scaffold/circuits/pol/verification_key.json
   must print `200`. Rewriting the project's input to `git+https://` does not help, because
   the transitive inputs are locked as `github:`. If the probe fails, run BCSETUP-006 and
   BCLAUNCH-005 and report the blocker.
-- **Memory.** Evaluating the basecamp 0.3.0 flake (about 3.3k lock nodes) peaks above about
-  4.8 GB of RAM before any build starts, and running out shows as a bare `SIGKILL` with no
-  error text. `nix build .#app --dry-run` only evaluates, so a `SIGKILL` there confirms it.
-  On a smaller host, reuse basecamp's own CI build instead of evaluating. It is pushed to
-  `https://cache.nix.logos.co/ci`; for 0.3.0 on x86_64-linux:
+- **Memory.** Building basecamp 0.4.0-rc.3's `#app` (about 1.8k lock nodes) evaluates and
+  builds its bundled-module metadata in one pass; nix peaked at about 7.2 GB of RAM on an
+  8 GB host and was killed. Running out shows as a bare `SIGKILL` with no error text. On a
+  host with less than about 10 GB free, reuse basecamp's own CI build instead of
+  evaluating. It is pushed to `https://cache.nix.logos.co/ci`; for 0.4.0-rc.3 on
+  x86_64-linux (the `#app` output of the tag's "Build & Release" run, which
+  `lifecycle-test` uses):
 
   ```bash
-  OUT=/nix/store/yf8mbqrxkgw0kjyfgs8f4491rjx9vypz-logos-basecamp-0.3.0
+  OUT=/nix/store/y15s1zgk1637z4gz1w1gfzyg2y56qyva-logos-basecamp-0.4.0-rc.3
   nix-store -r "$OUT" --option extra-substituters https://cache.nix.logos.co/ci --option require-sigs false
   CACHE=$("$SCAFFOLD_BIN" doctor --json | jq -r '.checks[] | select(.name=="cache root") | .detail' | cut -d' ' -f1)   # or $LOGOS_SCAFFOLD_CACHE_ROOT
-  mkdir -p "$CACHE/basecamp/bbe5da0e038ef19095690f4164a8ddaab0915821"
-  nix build "$OUT" --out-link "$CACHE/basecamp/bbe5da0e038ef19095690f4164a8ddaab0915821/app-result"
+  mkdir -p "$CACHE/basecamp/5f8d8314a9886ef705cb08b51dc722954ae02eec"
+  nix build "$OUT" --out-link "$CACHE/basecamp/5f8d8314a9886ef705cb08b51dc722954ae02eec/app-result"
   ```
 
   `basecamp setup` reuses an existing build for an unchanged commit pin, so everything after
@@ -283,19 +285,23 @@ ls "$P"/.scaffold/circuits/pol/verification_key.json
   https://cache.nix.logos.co/public`, but scaffold runs a plain `nix build`, which honours it
   only for a trusted user. Without it a cold `basecamp setup` builds a Qt closure from source.
   Add the substituter and its key to `~/.config/nix/nix.conf` (as a `trusted-users` member),
-  and say which mode any reported duration was measured in.
+  and say which mode any reported duration was measured in. The key changed in November 2026
+  to `public:zaDAOkd+E3cQyFm9J7qejQYd9HoLJc1SJvnk68hNWeI=`. Nix keeps one trusted key per
+  key name, and every Logos key is named `public`, so list the new key **first** if older
+  ones stay in `trusted-public-keys`; otherwise every path is rejected with `not signed by
+  any of the keys in 'trusted-public-keys'` and built from source.
 - **A module project.** Its `flake.nix` exposes `packages.<system>.lgx`, built with
-  `logos-module-builder` 0.3.0. That repo's `templates/minimal-module` (a core module) is the
+  `logos-module-builder` 0.3.3. That repo's `templates/minimal-module` (a core module) is the
   smallest one; add `templates/ui-qml` as a second sub-flake to cover a UI plugin (it has
-  an icon, which BCSETUP-007 needs). Copy them out of a clone of that repo at tag `0.3.0`:
-  `nix flake init -t github:logos-co/logos-module-builder/0.3.0#minimal-module` fails, because
-  the flake exports no templates. Pin the copied template's `logos-module-builder` input to
-  `github:logos-co/logos-module-builder/0.3.0`, since the templates track `main`. Without
+  an icon, which BCSETUP-007 needs). Copy them out of a clone of that repo at tag `0.3.3`
+  (`git archive 0.3.3 templates/minimal-module | tar -x`). Pin the copied template's
+  `logos-module-builder` input to `github:logos-co/logos-module-builder/0.3.3`, since the
+  templates track `main`. Without
   the Logos binary cache the first `nix build .#lgx` compiles the Logos libraries (about 35
   minutes on 4 CPUs). Packages from older tooling do not install. The contract
   is `docs/basecamp-module-requirements.md` (`"$SCAFFOLD_BIN" basecamp docs`).
 - **A graphical session for launch.** With `QT_QPA_PLATFORM=xcb` and no reachable X display,
-  basecamp 0.3.0 aborts at startup (SIGABRT, empty log, no `launch.state`). In a headless
+  basecamp aborts at startup (SIGABRT, empty log, no `launch.state`). In a headless
   container start `Xvfb :<n>` and confirm it with `xdpyinfo` before blaming the launch.
   For Wayland (BCLAUNCH-001 step 4), headless: `weston --backend=headless --socket=wayland-1`.
   `QT_QPA_PLATFORM=offscreen` starts the app and its modules but cannot be driven. `xdotool`
@@ -366,6 +372,6 @@ provisioning.
 - **Circuits:** the `logos-blockchain-circuits` release pinned in `[circuits]` and
   materialized into `.scaffold/circuits`.
 - **Basecamp / lgpm:** the Logos desktop app and its package manager. Scaffold supports
-  basecamp 0.3.0 only, and the basecamp and lgpm pins move as one set.
+  basecamp 0.4.0-rc.3 only, and the basecamp and lgpm pins move as one set.
 - **Profile:** an isolated basecamp XDG/HOME tree (`alice`, `bob`, or a custom profile).
 - **Test node:** a disposable sequencer instance for integration tests.

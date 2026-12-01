@@ -17,8 +17,8 @@ use crate::constants::{
     BASECAMP_PORTABLE_ATTRS, BASECAMP_PREINSTALLED_MODULES, BASECAMP_PROFILES_REL,
     BASECAMP_PROFILE_ALICE, BASECAMP_PROFILE_BOB, BASECAMP_SOURCE, BASECAMP_XDG_APP_SUBPATH_DEV,
     BASECAMP_XDG_APP_SUBPATH_PORTABLE, DEFAULT_BASECAMP_PIN, DEFAULT_BASECAMP_RELEASE,
-    DEFAULT_LGPM_PIN, LGPM_ATTR, LGPM_ATTR_PORTABLE, LGPM_SOURCE, RETIRED_BASECAMP_PIN_SETS,
-    RETIRED_DEPENDENCY_FLAKES, RETIRED_PREINSTALLED_MODULES,
+    DEFAULT_LGPM_PIN, DEFAULT_MODULE_BUILDER_RELEASE, LGPM_ATTR, LGPM_ATTR_PORTABLE, LGPM_SOURCE,
+    RETIRED_BASECAMP_PIN_SETS, RETIRED_DEPENDENCY_FLAKES, RETIRED_PREINSTALLED_MODULES,
 };
 use crate::model::{
     BasecampConfig, BasecampSource, BasecampState, ModuleEntry, ModuleRole, Project, RepoBuild,
@@ -571,7 +571,7 @@ fn build_lgpm(project_root: &Path, out_dir: &Path, flake_ref: &str) -> DynResult
 }
 
 fn resolve_basecamp_binary(app_link: &Path) -> DynResult<PathBuf> {
-    // Entry points basecamp 0.3.0 ships, per `[repos.basecamp].attr`:
+    // Entry points basecamp 0.4.0 ships, per `[repos.basecamp].attr`:
     //
     //   - `#app` (dev): `bin/LogosBasecamp` is a `/bin/sh` launcher that
     //     exports `QT_PLUGIN_PATH` / `QML2_IMPORT_PATH` / `LD_LIBRARY_PATH` and
@@ -1421,11 +1421,57 @@ fn cmd_basecamp_run(project: Project, module: String, host: Option<String>) -> D
                 .arg("run")
                 .arg(&target)
                 .args(sibling_override_args(&project, entry, &target));
+            // A UI module's `nix run` (logos-module-builder after 0.3.3) opens
+            // it in basecamp's standalone mode via
+            // `nix run ${LOGOS_BASECAMP:-github:logos-co/logos-basecamp}#dev`,
+            // i.e. basecamp `master` unless told otherwise. Point it at the
+            // project's pinned basecamp so `run` and `launch` exercise the
+            // same release. A caller's own LOGOS_BASECAMP wins; flakes that
+            // never read it are unaffected.
+            if std::env::var_os(LOGOS_BASECAMP_ENV_VAR).is_none() {
+                let basecamp = pinned_basecamp_flake(project.config.basecamp_repo.as_ref());
+                println!("  {LOGOS_BASECAMP_ENV_VAR}={basecamp} (the project's pinned basecamp)");
+                cmd.env(LOGOS_BASECAMP_ENV_VAR, basecamp);
+            }
             let err = cmd.exec();
             // exec() only returns on failure.
             bail!("failed to exec `nix run {target}`: {err}");
         }
         other => bail!("unknown --host `{other}`; expected `standalone`"),
+    }
+}
+
+/// Env var logos-module-builder's standalone launcher reads for the basecamp
+/// flake whose `#dev` app it runs (`lib/mkBasecampApp.nix`).
+const LOGOS_BASECAMP_ENV_VAR: &str = "LOGOS_BASECAMP";
+
+/// The project's pinned basecamp as a flake ref without an output, for
+/// [`LOGOS_BASECAMP_ENV_VAR`]. `[repos.basecamp].source` is a git URL (it is
+/// what `setup` clones), so a URL source becomes `git+<url>?rev=<pin>` (or
+/// `?ref=` for a branch or tag); anything else is taken to be a flake ref
+/// already and gets `/<pin>`. Unset fields fall back to scaffold's defaults,
+/// as in `setup`.
+fn pinned_basecamp_flake(repo: Option<&RepoRef>) -> String {
+    let source = repo
+        .map(|r| r.source.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(BASECAMP_SOURCE);
+    let pin = repo
+        .map(|r| r.pin.as_str())
+        .filter(|p| !p.is_empty())
+        .unwrap_or(DEFAULT_BASECAMP_PIN);
+    let is_url = ["https://", "http://", "ssh://", "file://"]
+        .iter()
+        .any(|scheme| source.starts_with(scheme));
+    if is_url {
+        let key = if is_commit_sha(pin) { "rev" } else { "ref" };
+        format!("git+{source}?{key}={pin}")
+    } else if source.starts_with("git+") {
+        let key = if is_commit_sha(pin) { "rev" } else { "ref" };
+        let sep = if source.contains('?') { '&' } else { '?' };
+        format!("{source}{sep}{key}={pin}")
+    } else {
+        format!("{source}/{pin}")
     }
 }
 
@@ -2569,7 +2615,7 @@ fn read_source_metadata_dependencies(src: &BasecampSource) -> Vec<DeclaredDepend
             continue;
         };
         for entry in arr {
-            // Basecamp 0.3.0 accepts both `"name"` and
+            // Basecamp 0.3.0+ accepts both `"name"` and
             // `{"name": …, "version": …, "signer": …}` entries; only the name
             // matters for resolving a flake to install.
             let name = entry
@@ -2719,7 +2765,7 @@ fn resolve_manifest_dependencies(
         }
         msg.push_str(&format!(
             "Remove them from `dependencies` in that module's metadata.json and rebuild it \
-             with `logos-module-builder` {DEFAULT_BASECAMP_RELEASE}.\n"
+             with `logos-module-builder` {DEFAULT_MODULE_BUILDER_RELEASE}.\n"
         ));
         msg.push_str(COMPAT_DOCS_BREADCRUMB);
         msg.push('\n');
@@ -3229,28 +3275,36 @@ fn lgpm_install_hint(err: &anyhow::Error) -> Option<&'static str> {
     // Only the first is a pin-set mismatch scaffold can explain; the rest are
     // package bugs whose own stderr is already the better message.
     if text.contains("content hashes") {
-        // liblgx validates structure + Merkle content hashes on install, and
-        // the CLI's default `warn` signature policy still runs that check.
-        // Packages from pre-0.2 module tooling carry no hashes at all.
+        // liblgx validates structure + Merkle content hashes on install under
+        // every signature policy (`--allow-unsigned` included). Packages from
+        // pre-0.2 module tooling carry no hashes at all.
         return Some(
             "this `.lgx` predates the content hashes the pinned `lgpm` validates on install. \
-             Rebuild the module with `logos-module-builder` 0.3.0 (or bundle it with \
+             Rebuild the module with `logos-module-builder` 0.3.3 (or bundle it with \
              `nix-bundle-lgx`), or pin an `[modules.<name>].flake` rev that does. \
              Overriding `[repos.lgpm].pin` to a pre-validation rev is not a fix: basecamp \
-             0.3.0 embeds the validating library too.",
+             0.4.0 re-hashes every installed package before it loads it.",
         );
     }
     if text.contains("Forbidden root entry") {
         // The reverse skew: the package is *newer* than the installer. An lgpm
         // older than basecamp 0.3.0's rejects the `assets/` directory (package
         // icons) that `logos-module-builder` 0.3.x adds at the archive root.
+        // Only reachable with a hand-pinned old `lgpm`.
         return Some(
             "this `.lgx` carries a root entry the pinned `lgpm` does not know — it was built \
              by newer module tooling than the installer. Run `logos-scaffold basecamp doctor` \
              and move `[repos.basecamp]` / `[repos.lgpm]` back to scaffold's default pin set.",
         );
     }
-    if text.contains("does not contain variant") {
+    // `does not contain variant` is the error line; a dev `lgpm` that finds the
+    // portable variant replaces it with "This is a dev build, which installs
+    // only '-dev' variants…", but its stderr warning (`has no variant matching
+    // this platform`) is printed in both cases.
+    if text.contains("does not contain variant")
+        || text.contains("has no variant matching this platform")
+        || text.contains("installs only '-dev' variants")
+    {
         // The dev stack accepts `<host>-dev` variants, the portable stack bare
         // `<host>` ones; a mismatch here means the module was built for the
         // other stack.
@@ -4568,7 +4622,7 @@ mod tests {
     }
 
     /// The pinned `lgpm` validates package structure and Merkle content hashes
-    /// on install — its default `warn` signature policy still runs that check.
+    /// on install under every signature policy.
     /// A `.lgx` from pre-0.2 module tooling has no hashes at all, and upstream's
     /// message names neither the cause nor the fix, so scaffold has to.
     #[test]
@@ -4931,6 +4985,32 @@ mod tests {
     }
 
     #[test]
+    fn pinned_basecamp_flake_follows_the_project_pin() {
+        assert_eq!(
+            pinned_basecamp_flake(None),
+            format!("git+{BASECAMP_SOURCE}?rev={DEFAULT_BASECAMP_PIN}")
+        );
+        let mut repo = default_basecamp_repo("0.4.0-rc.3");
+        assert_eq!(
+            pinned_basecamp_flake(Some(&repo)),
+            format!("git+{BASECAMP_SOURCE}?ref=0.4.0-rc.3")
+        );
+        repo.source = "github:someone/logos-basecamp".to_string();
+        repo.pin = DEFAULT_BASECAMP_PIN.to_string();
+        assert_eq!(
+            pinned_basecamp_flake(Some(&repo)),
+            format!("github:someone/logos-basecamp/{DEFAULT_BASECAMP_PIN}")
+        );
+        repo.source = String::new();
+        repo.pin = String::new();
+        assert_eq!(
+            pinned_basecamp_flake(Some(&repo)),
+            pinned_basecamp_flake(None),
+            "blank fields fall back to the defaults, as in setup"
+        );
+    }
+
+    #[test]
     fn is_commit_sha_accepts_only_full_hex_ids() {
         assert!(is_commit_sha(DEFAULT_BASECAMP_PIN));
         assert!(!is_commit_sha("0.3.0"));
@@ -4961,6 +5041,39 @@ mod tests {
         assert!(
             hint.contains("#lgx-portable") && hint.contains("[repos.basecamp].attr"),
             "hint must name both sides of the mismatch, got: {hint}"
+        );
+    }
+
+    /// Since basecamp 0.4.0's `lgpm`, a dev build that finds the portable
+    /// variant replaces the `does not contain variant` error with its own
+    /// wording (logos-basecamp#328). Both the new error and the stderr warning
+    /// lgpm prints in every case must still reach the hint.
+    #[test]
+    fn lgpm_install_hint_explains_the_dev_build_wording() {
+        for stderr in [
+            "Error: This is a dev build, which installs only '-dev' variants; the package \
+             has the portable variant 'linux-amd64'. Use a portable build: \
+             https://github.com/logos-co/logos-basecamp/#portable-builds",
+            "Warning: package '/x.lgx' has no variant matching this platform: tried \
+             [linux-amd64-dev, linux-x86_64-dev], package provides [linux-amd64].",
+        ] {
+            let hint = lgpm_install_hint(&lgpm_failure(stderr))
+                .unwrap_or_else(|| panic!("no hint for: {stderr}"));
+            assert!(hint.contains("#lgx-portable"), "got: {hint}");
+        }
+    }
+
+    /// The hash hint names a module-builder release in a `&'static str`; keep it
+    /// in step with the constant the rest of scaffold quotes.
+    #[test]
+    fn lgpm_install_hint_names_the_current_module_builder_release() {
+        let err = lgpm_failure("Package validation failed: Missing content hashes in manifest");
+        let hint = lgpm_install_hint(&err).unwrap();
+        assert!(
+            hint.contains(&format!(
+                "`logos-module-builder` {DEFAULT_MODULE_BUILDER_RELEASE}"
+            )),
+            "got: {hint}"
         );
     }
 
@@ -5148,7 +5261,7 @@ mod tests {
         assert_eq!(env.get("LOGOS_USER_DIR").map(PathBuf::from), Some(expected));
     }
 
-    /// Basecamp 0.1.x read `LOGOS_DATA_DIR`; scaffold supports only 0.3.0,
+    /// Basecamp 0.1.x read `LOGOS_DATA_DIR`; scaffold supports only 0.4.0,
     /// which never reads it, so `launch` must not invent one.
     #[test]
     fn set_module_root_env_does_not_export_the_retired_data_dir_key() {
@@ -7074,17 +7187,24 @@ mod tests {
     }
 
     /// The bundled set is basecamp's, and it changes with the release: 0.3.0
-    /// folded `main_ui` into the app and added `modules_state`, the module
-    /// lifecycle registry. Every bundled name has to be skipped or
-    /// `basecamp modules` goes hunting for a flake ref that does not exist and
-    /// fails the capture.
+    /// folded `main_ui` into the app and added `modules_state`; 0.4.0 added
+    /// `intents_module`, `app_manager_ui` and `storage_module`. Every bundled
+    /// name has to be skipped or `basecamp modules` goes hunting for a flake
+    /// ref that does not exist (or captures a second storage node).
     #[test]
-    fn resolve_manifest_dependencies_skips_the_0_3_0_bundled_module_names() {
+    fn resolve_manifest_dependencies_skips_the_0_4_0_bundled_module_names() {
         let tmp = tempdir().expect("tempdir");
         seed_module_metadata(
             tmp.path(),
             "mymod",
-            &["package_downloader", "modules_state", "capability_module"],
+            &[
+                "package_downloader",
+                "modules_state",
+                "capability_module",
+                "intents_module",
+                "app_manager_ui",
+                "storage_module",
+            ],
         );
         let project = BasecampSource::Flake(format!("path:{}#lgx", tmp.path().display()));
         let new_entries =
@@ -7135,14 +7255,16 @@ mod tests {
         // which resolves to module_name `storage_module`. The resolver must
         // see that and skip it.
         let tmp = tempdir().expect("tempdir");
-        seed_module_metadata(tmp.path(), "yolo", &["storage_module"]);
+        // `storage_module` itself is bundled since basecamp 0.4.0, so the skip
+        // is exercised with a name basecamp does not ship.
+        seed_module_metadata(tmp.path(), "yolo", &["chat_module"]);
         let project = BasecampSource::Flake(format!("path:{}#lgx", tmp.path().display()));
 
         let mut captured = std::collections::BTreeMap::new();
         captured.insert(
-            "storage_module".to_string(),
+            "chat_module".to_string(),
             ModuleEntry {
-                flake: "github:logos-co/logos-storage-module/abc123#lgx".to_string(),
+                flake: "github:logos-co/logos-chat-module/abc123#lgx".to_string(),
                 role: ModuleRole::Project,
                 standalone_app: None,
             },

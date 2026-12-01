@@ -172,6 +172,19 @@ by a dependency bot that treats each repo separately. That is the honest shape o
 the dependency, and the dogfooding spec (`.dogfooding/index.md`) re-opens every
 basecamp scenario when any member of the set changes.
 
+### Addendum: basecamp 0.4.0-rc.3
+
+The 0.4.0 bump kept the rule and loosened one corollary. Basecamp 0.4.0-rc.3
+bundles modules built against several `logos-protocol` revs (module-builder 0.3.0
+through 0.3.3), so "a companion must link exactly basecamp's SDK set" is no longer
+what the release itself does. The companion constraint is now: it exposes `#lgx`,
+passes the pinned `lgpm`'s validation, and loads with only what basecamp bundles.
+That is why `delivery_module` is pinned at `v0.4.0-rc.4` (module-builder 0.3.1)
+and not `rc.5`, which makes the unbundled `rln_module` a required dependency.
+The writer = reader coupling got stronger: basecamp now re-hashes every package
+`lgpm` installed against the `manifest.json` it wrote before loading it, so a
+split pair fails at load even when install succeeded.
+
 ## Scaffold Supports One Basecamp Release
 
 Until 0.2.3 scaffold kept compatibility code for every basecamp generation it
@@ -209,6 +222,11 @@ and the 0.2.x → 0.3.0 research had to re-verify every one before it could be
 trusted or deleted. The cost of the rule is that a user who deliberately stays
 on an older basecamp gets no help from scaffold with its quirks; that user can
 stay on the scaffold release that shipped with it.
+
+Release candidates are not an exception. Scaffold moved to basecamp 0.4.0-rc.3
+(with 0.3.0 added to the retired tables) rather than carrying 0.3.0 and 0.4.0
+side by side until 0.4.0 is final: the `B` series runs against one pin, and the
+final 0.4.0 is a normal pin bump with `0.4.0-rc.3` appended to the retired sets.
 
 ## Sibling `--override-input` Resolves By Declared Input Name
 
