@@ -100,9 +100,10 @@ A project with BUILD-001 done (a repeated `setup` is quick).
 
 ### Expected
 When the reader of stdout hangs up (`lgs … | head -1`), the command ends like other Unix
-tools: killed by SIGPIPE (shell status 141), with nothing on stderr. It never prints a Rust
-panic or `error: Broken pipe`, and never exits 101. A broken pipe on a *child's* stdin (a
-wallet that exits before reading its password) is still reported as an error.
+tools: killed by SIGPIPE (shell status 141), with nothing on stderr. The same holds when
+stderr goes to the closed pipe too (`lgs … 2>&1 | head`) and the command has an error to
+print. It never prints a Rust panic or `error: Broken pipe`, and never exits 101. A broken
+pipe on a *child's* stdin is still reported as an error.
 
 ### Preconditions
 Bash (`PIPESTATUS`). A project with BUILD-001 done for step 2.
@@ -110,7 +111,9 @@ Bash (`PIPESTATUS`). A project with BUILD-001 done for step 2.
 ### Steps
 1. `for c in "--help" "completions zsh" "test-node start --help"; do "$SCAFFOLD_BIN" $c 2>/tmp/err.txt | head -1 >/dev/null; echo "$c: status=${PIPESTATUS[0]} stderr=[$(cat /tmp/err.txt)]"; done`
 2. In a project: `"$SCAFFOLD_BIN" doctor 2>/tmp/err.txt | head -1 >/dev/null; echo "status=${PIPESTATUS[0]} stderr=[$(cat /tmp/err.txt)]"`
+3. Outside a project (an error on stderr): `for i in 1 2 3 4 5; do "$SCAFFOLD_BIN" doctor 2>&1 | head -c1 >/dev/null; echo "status=${PIPESTATUS[0]}"; done`
 
 ### Success criteria
-- Every status is 141 or 0 (0 when the whole output fit in the pipe before `head` exited),
-  never 101 or 1, and every `stderr=[...]` is empty.
+- Steps 1 and 2: every status is 141 or 0 (0 when the whole output fit in the pipe before
+  `head` exited), never 101 or 1, and every `stderr=[...]` is empty.
+- Step 3: every status is 141 or 1 (1 when the error fit in the pipe), never 101.

@@ -4,151 +4,130 @@ prefix: RUNNER
 surface: cli
 scenarios:
   - id: RUNNER-001
-    title: Public runners write their data on chain
+    title: Public runners deploy their program and write their data on chain
     priority: P1
     provenance: documented
     source: DOGFOODING.md@740e5e9 D6
-    depends_on: [DEPLOY-001]
-  - id: RUNNER-003
-    title: Bad runner input fails with a clear error
-    priority: P2
-    provenance: documented
-    source: DOGFOODING.md@740e5e9 D6
-    depends_on: [DEPLOY-001]
+    depends_on: [BUILD-001, LOCALNET-001, WALLET-001]
   - id: RUNNER-004
     title: A private runner's write is visible after sync-private
     priority: P1
     provenance: documented
     source: DOGFOODING.md@740e5e9 D6
-    depends_on: [DEPLOY-001]
+    depends_on: [RUNNER-001]
   - id: RUNNER-005
-    title: Tail-call runner lands its greeting with build-synced callee ids
+    title: Tail-call and PDA runners land their writes through a second program
     priority: P2
     provenance: documented
     source: DOGFOODING.md@740e5e9 D6
-    depends_on: [DEPLOY-001]
-retired: [RUNNER-002]
+    depends_on: [RUNNER-001]
+retired: [RUNNER-002, RUNNER-003]
 ---
 
 # Example runners
 
-The default template ships `cargo run --bin run_*` clients for its example programs. They are
-the final proof that the pipeline works: a deploy means nothing if a client cannot change
-state through it. Related: [Deploy](deploy.md), [Wallet](wallet.md).
+The default template ships LEZ's own `examples/program_deployment` clients
+(`cargo run --bin run_*`). Each one deploys the program it needs through `program_loader`,
+then sends it a transaction, with fees paid by a funded account. They are the final proof
+that the toolchain works end to end: a client changes state through a program it deployed.
+The template README's "Run the examples" is the user-facing version of this feature.
+Related: [Deploy](deploy.md), [Wallet](wallet.md).
 
-Common to every scenario here:
+Common to every scenario here (in the project root, after `build`):
 
 ```bash
-export NSSA_WALLET_HOME_DIR="$PWD/.scaffold/wallet" LEE_WALLET_HOME_DIR="$PWD/.scaffold/wallet"
-acct() { "$SCAFFOLD_BIN" -q wallet -- account new "$1" | grep -o 'account_id [A-Za-z]*/[A-Za-z0-9]*' | cut -d/ -f2; }   # acct public → bare base58 id
-data() { "$SCAFFOLD_BIN" -q wallet -- account get --account-id "$1" | python3 -c 'import sys,re; m=re.search(r"\"data\":\"([0-9a-f]*)\"", sys.stdin.read()); print(bytes.fromhex(m.group(1)).decode() if m else "no data yet")'; }
+export LEE_WALLET_HOME_DIR="$PWD/.scaffold/wallet" RISC0_DEV_MODE=1
+export PAYER="$(sed -n 's|^default_address=Public/||p' .scaffold/state/wallet.state)"
+export BIN=target/riscv-guest/example_program_deployment_methods/example_program_deployment_programs/riscv32im-risc0-zkvm-elf/release   # [build].guest = "local"
+# docker builds: export BIN=target/riscv-guest-docker/riscv32im-risc0-zkvm-elf/docker
+acct() { "$SCAFFOLD_BIN" -q wallet -- account new "$1" | grep -o "$(tr a-z A-Z <<<"${1:0:1}")${1:1}/[A-Za-z0-9]*" | head -1 | cut -d/ -f2; }   # acct public → bare base58 id
+record() { "$SCAFFOLD_BIN" -q wallet -- account get --account-id "$1" --scope all; }
 ```
 
-- Export both wallet-home names: with only `NSSA_…`, a v0.2.x wallet silently uses
-  `~/.lee/wallet`.
-- Runners take the bare base58 id; `wallet account get` needs `Public/<id>` or `Private/<id>`
-  (a bare id fails with `Unsupported privacy kind`).
-- Use a fresh account per runner. The first program to write an account owns it, and a later
-  write by another program is rejected with `UnauthorizedDataModification`.
-- Reads lag block production (15 seconds by default): poll `data` for up to about 90 seconds
-  before recording a failure. A runner can exit 0 while execution was rejected; if the state
-  never changes, check `.scaffold/logs/sequencer.log` for `failed execution check`.
-- The first `cargo run` compiles the clients (about a minute).
+- Runners take the bare base58 id; `wallet account get` needs `Public/<id>` or `Private/<id>`.
+- `account get` without `--scope all` shows only the balance; with it, each program's record
+  on the account is a `Record of program <address>` line followed by the record as hex
+  (`486f6c61206d756e646f21` is `Hola mundo!`).
+- A runner exits once its transaction is submitted; the write lands with a following block
+  (every 2 s), so a read straight after it can show `Account is Uninitialized`. Read again a
+  few seconds later before recording a failure.
+- The payer is the project default (funded by `run` or `wallet topup`); a runner that cannot
+  pay fails at its deploy.
+- Upstream runners `unwrap()` their arguments: a missing or malformed argument panics with
+  a backtrace. That is LEZ's example code, not a scaffold failure.
+- The first `cargo run` compiles the clients (a few minutes).
 
-## RUNNER-001 — Public runners write their data on chain
-
-### Expected
-`run_hello_world <A>` and `run_hello_world_with_move_function write-public <B> "<msg>"` each
-print `submitted transaction: tx_hash=…` and a `verification hint:` line pointing at `wallet
-account get`, and exit 0. Once the block lands, A's `data` is `Hola mundo!`, B's is the
-message, and each account's `program_owner` is set.
-
-### Preconditions
-DEPLOY-001, and two fresh accounts: `A=$(acct public); B=$(acct public)`.
-
-### Steps
-1. `cargo run --bin run_hello_world -- "$A"`
-2. `cargo run --bin run_hello_world_with_move_function -- write-public "$B" "dogfood-test-message"`
-3. Poll `data Public/$A; data Public/$B`, then
-   `"$SCAFFOLD_BIN" wallet -- account get --account-id Public/$A | grep -o '"program_owner":[^,]*'`
-
-### Success criteria
-- Both runners exit 0 and print a `tx_hash` and the verification hint.
-- `data` prints `Hola mundo!` for A and `dogfood-test-message` for B, and `program_owner` is
-  non-null.
-
-## RUNNER-003 — Bad runner input fails with a clear error
+## RUNNER-001 — Public runners deploy their program and write their data on chain
 
 ### Expected
-A non-base58 account ID gives a clear parse error, not a panic. With localnet down, the
-runner fails with a connection error.
+`run_hello_world "$BIN/hello_world.bin" <A> "$PAYER"` and
+`run_hello_world_with_move_function "$BIN/hello_world_with_move_function.bin" "$PAYER"
+write-public <B> "<msg>"` each print `Deployed Program with {"program_id":"<address>"}`,
+`Transaction is included in block <n>`, and exit 0. A's record from that program is `Hola
+mundo!`, B's is the message.
 
 ### Preconditions
-DEPLOY-001 and any account id `A`.
+BUILD-001, LOCALNET-001, WALLET-001, and two fresh accounts: `A=$(acct public); B=$(acct public)`.
 
 ### Steps
-1. `cargo run --bin run_hello_world -- not-base58!; echo "exit=$?"`
-2. `"$SCAFFOLD_BIN" localnet stop; cargo run --bin run_hello_world -- "$A"; echo "exit=$?"; "$SCAFFOLD_BIN" localnet start`
+1. `cargo run --bin run_hello_world -- "$BIN/hello_world.bin" "$A" "$PAYER"`
+2. `cargo run --bin run_hello_world_with_move_function -- "$BIN/hello_world_with_move_function.bin" "$PAYER" write-public "$B" dogfood-test-message`
+3. `record Public/$A; record Public/$B`
+4. `cargo run --bin run_hello_world_with_authorization -- "$BIN/hello_world_with_authorization.bin" "$(acct public)" "$PAYER"`
 
 ### Success criteria
-- Step 1 exits non-zero with `invalid account_id … (expected base58 account id)`, and no
-  `panicked at` / `unwrap()` backtrace.
-- Step 2 exits non-zero with a connection error (`failed to query account nonce from
-  sequencer … Connection refused`); record its exact text.
+- Steps 1, 2 and 4 exit 0, each with its own `program_id` and an included block.
+- Step 3: A has `Record of program <step 1's program_id>` with `486f6c61206d756e646f21`, B has
+  one with the hex of `dogfood-test-message`.
 
 ## RUNNER-004 — A private runner's write is visible after sync-private
 
 ### Expected
-`run_hello_world_private <P>` exits 0 and prints `tx_hash=…` and two hints:
-`wallet account sync-private` and `wallet account get --account-id Private/<P>`. After the
-block lands, `account sync-private` followed by that `account get` shows the wallet's
-decrypted copy of P with `data` = `Hola mundo!` and the hello_world `program_owner`.
+A private execution pays its fee from the private account inside the proof, so the account
+is funded first with `wallet topup --address Private/<P>` (a private transfer the wallet
+proves in dev mode). `run_hello_world_private "$BIN/hello_world.bin" <P> "$PAYER"` then
+deploys hello_world, proves the call locally and exits 0. After `account sync-private`,
+`account get --scope all` on `Private/<P>` shows the record `486f6c61206d756e646f21`.
 
 ### Preconditions
-DEPLOY-001 and a fresh private account: `P=$(acct private)`.
+RUNNER-001 and a fresh private account: `P=$(acct private)`.
 
 ### Steps
-1. `grep -A1 'name = "risc0-zkvm"' Cargo.lock` (expect the provisioned `r0vm`'s version, 3.0.5)
-2. `RISC0_DEV_MODE=1 cargo run --bin run_hello_world_private -- "$P"`
-3. Poll `"$SCAFFOLD_BIN" -q wallet -- account sync-private >/dev/null; data Private/$P`
+1. `grep -A1 'name = "risc0-zkvm"' Cargo.lock` (expect the provisioned `r0vm`'s version, 3.1.0)
+2. `"$SCAFFOLD_BIN" wallet topup --address "Private/$P"`
+3. `cargo run --bin run_hello_world_private -- "$BIN/hello_world.bin" "$P" "$PAYER"`
+4. `"$SCAFFOLD_BIN" -q wallet -- account sync-private; record Private/$P`
 
 ### Success criteria
-- The runner exits 0 and prints both hints.
-- After a sync, `data` prints `Hola mundo!` and `program_owner` is non-null.
+- Step 2 exits 0 with a `Tx:` line (no `RISC0_DEV_MODE` needed: topup sets it from
+  `[localnet].risc0_dev_mode`).
+- Step 3 exits 0 with a `program_id`.
+- Step 4 shows a `Record of program <step 3's program_id>` with `486f6c61206d756e646f21`.
 
 ### Notes
 The chain holds only a commitment for P; `account get` on a `Private/` ID reads the wallet's
-local copy, which only `sync-private` updates, so `Account is Uninitialized` right after the
-runner only means the block had not landed. `RISC0_DEV_MODE=1` matches the localnet's
-dev-mode proving; without it the host builds a real proof. A host `risc0-zkvm` newer than
-`r0vm` fails with `Your installation of the r0vm server is not compatible with your host's
-risc0-zkvm crate`: the template pins both with `=`, and an older project needs `cargo update
--p risc0-zkvm --precise 3.0.5`, then `lgs build` and `lgs deploy`. The other private paths
-(`run_hello_world_with_move_function write-private` and `move-data-public-to-private`,
-`run_hello_world_through_tail_call_private`) are checked the same way when their code
-changes.
+local copy, which only `sync-private` updates, so a missing record right after the runner
+means the block had not landed: sync and read again. Without `RISC0_DEV_MODE=1` the host
+builds a real proof (minutes and many GB of RAM). Skipping step 2 makes step 3 fail at
+proving, because the private account cannot pay its fee.
 
-## RUNNER-005 — Tail-call runner lands its greeting with build-synced callee ids
+## RUNNER-005 — Tail-call and PDA runners land their writes through a second program
 
 ### Expected
-The tail-call callers embed their callees' program ids. `build` rewrites
-`HELLO_WORLD_PROGRAM_ID_HEX` in `simple_tail_call.rs` and
-`HELLO_WORLD_WITH_AUTHORIZATION_PROGRAM_ID_HEX` in `tail_call_with_pda.rs` to match the build,
-rebuilds once and prints `Updated … program id …`. An unchanged rebuild prints nothing.
-`run_hello_world_through_tail_call` signs its transaction, and on a fresh account it lands
-`Hello from tail call`.
+The tail-call runners deploy a caller and its callee from the two binaries they are given.
+`run_hello_world_through_tail_call` writes `Hello from tail call` to a fresh account;
+`run_hello_world_with_authorization_through_tail_call_with_pda` prints `The program derived
+account id is: <id>` and lands its write on that PDA. Both exit 0.
 
 ### Preconditions
-DEPLOY-001 and a fresh account: `T=$(acct public)`.
+RUNNER-001 and a fresh account: `T=$(acct public)`.
 
 ### Steps
-1. `"$SCAFFOLD_BIN" build 2>&1 | grep -c 'Updated .* program id'` (the project is already
-   built, so this is the unchanged rebuild)
-2. `cargo run --bin run_hello_world_through_tail_call -- "$T"`
-3. Poll `data Public/$T`, then
-   `grep -c -E 'Unknown program|ClaimedUnauthorizedAccount' .scaffold/logs/sequencer.log`
+1. `cargo run --bin run_hello_world_through_tail_call -- "$BIN/simple_tail_call.bin" "$BIN/hello_world.bin" "$T" "$PAYER"`
+2. `record Public/$T`
+3. `cargo run --bin run_hello_world_with_authorization_through_tail_call_with_pda -- "$BIN/tail_call_with_pda.bin" "$BIN/hello_world_with_authorization.bin" "$PAYER"`
 
 ### Success criteria
-- Step 1 prints `0`. (The first build of a fresh project is where the `Updated …` lines
-  appear: look for them in BUILD-002's or BUILD-005's output.)
-- `data` prints `Hello from tail call`, and step 3's count is `0`.
+- Step 1 exits 0, and step 2 shows the hex of `Hello from tail call`
+  (`48656c6c6f2066726f6d207461696c2063616c6c`).
+- Step 3 exits 0 and prints the PDA and an included block.
