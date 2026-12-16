@@ -80,7 +80,8 @@ pub(crate) enum LocalnetError {
     ExitedBeforeReady { pid: u32, log_tail: String },
 
     #[error(
-        "localnet start timed out after {timeout_sec}s (pid={pid})\nlast logs:\n{log_tail}\n\
+        "localnet start timed out: the sequencer (pid={pid}) neither served RPC nor logged \
+         anything for {timeout_sec}s\nlast logs:\n{log_tail}\n\
          Next: run `logos-scaffold localnet status` to check for a foreign listener or stale \
          state on the port, then `logos-scaffold localnet logs --tail 200` for startup errors. \
          Raise `--timeout-sec` if the sequencer is merely slow to bind."

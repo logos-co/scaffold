@@ -7,7 +7,7 @@ use toml_edit::DocumentMut;
 
 use crate::config::serialize_config;
 use crate::constants::{FRAMEWORK_KIND_DEFAULT, SCAFFOLD_TOML_SCHEMA_VERSION};
-use crate::migrate::migrate_to_v0_2_0;
+use crate::migrate::migrate_to_current;
 use crate::state::write_text_atomic;
 use crate::template::project::ensure_scaffold_in_gitignore;
 use crate::template::skills::apply_skills;
@@ -39,7 +39,7 @@ pub(crate) fn cmd_init_at(
             )
         })?;
 
-        let report = migrate_to_v0_2_0(&mut doc)?;
+        let report = migrate_to_current(&mut doc)?;
         let migrated = !report.changes.is_empty();
 
         if migrated {
@@ -123,6 +123,7 @@ pub(crate) fn cmd_init_at(
             if let Some(hint) = report.hand_edit_hint {
                 println!("  ! {hint}");
             }
+            print_stale_code_hint(target, &doc);
         } else {
             // Already at current schema. Re-run is the user-facing entry point
             // for refreshing the shipped AI skills, and also recovers from a
@@ -158,7 +159,7 @@ pub(crate) fn cmd_init_at(
         return Ok(());
     }
 
-    // Fresh init — schema 0.2.0 by construction. Create the .scaffold/
+    // Fresh init — the current schema by construction. Create the .scaffold/
     // directories first so that a failure here leaves no scaffold.toml
     // behind and a re-run starts cleanly.
     let cfg = crate::config::default_config(FRAMEWORK_KIND_DEFAULT);
@@ -204,19 +205,53 @@ fn create_scaffold_dirs(target: &Path) -> DynResult<()> {
     Ok(())
 }
 
+/// Migration moves the config onto the new stack, not the code: warn when
+/// the project's own Cargo manifests still build against another LEZ.
+fn print_stale_code_hint(target: &Path, doc: &toml_edit::DocumentMut) {
+    let Some(pin) = doc
+        .get("repos")
+        .and_then(|r| r.get("lez"))
+        .and_then(|l| l.get("pin"))
+        .and_then(toml_edit::Item::as_str)
+    else {
+        return;
+    };
+    let default = crate::constants::DEFAULT_LEZ;
+    let pin_tag = (pin == default.sha).then_some(default.tag);
+    let stale = crate::lez::stale_lez_dependencies(target, pin, pin_tag);
+    if stale.is_empty() {
+        return;
+    }
+    println!(
+        "  ! the project's code still depends on another LEZ ({}). It will build but be \
+         refused by the {} localnet: port it to {} (LEZ's examples/program_deployment is the \
+         reference) or start a fresh project with `logos-scaffold new`, then run \
+         `logos-scaffold localnet reset --reset-wallet --yes` to drop the old chain and wallet.",
+        crate::lez::describe_stale_lez_dependencies(&stale),
+        pin_tag.unwrap_or("pinned"),
+        pin_tag.unwrap_or("the pinned LEZ"),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A scaffold.toml from the previous release stack (schema 0.2.0).
+    fn v0_2_0_toml() -> String {
+        format!(
+            "[scaffold]\nversion = \"0.2.0\"\n\n[repos.lez]\nsource = \"{}\"\npin = \"47eba256479f6f785acbd138834340703cd03401\"\n\n[repos.spel]\nsource = \"{}\"\npin = \"4107dcb14ec0eb64e9e80a9691a3df0b9acd3c2b\"\n\n[wallet]\nhome_dir = \".scaffold/wallet\"\n\n[circuits]\nversion = \"0.4.2\"\n",
+            crate::constants::LEZ_SOURCE,
+            crate::constants::SPEL_SOURCE
+        )
+    }
     use crate::config::parse_config;
-    use crate::constants::{
-        BASECAMP_ATTR, DEFAULT_LEZ, DEFAULT_LGPM_PIN, DEFAULT_SPEL, LEZ_SOURCE, LGPM_ATTR,
-        SPEL_SOURCE,
-    };
+    use crate::constants::{BASECAMP_ATTR, DEFAULT_LEZ, DEFAULT_SPEL, LGPM_ATTR};
     use std::fs;
     use tempfile::tempdir;
 
     #[test]
-    fn init_writes_parseable_v0_2_0_scaffold_toml() {
+    fn init_writes_parseable_current_scaffold_toml() {
         let temp = tempdir().expect("tempdir");
         let target = temp.path();
         cmd_init_at(target, "lgs", false, false).expect("init");
@@ -246,7 +281,7 @@ mod tests {
         let text = fs::read_to_string(target.join("scaffold.toml")).expect("read");
         assert!(
             !text.contains("url ="),
-            "v0.2.0 scaffold.toml must not contain url field; got:\n{text}"
+            "scaffold.toml must not contain url field; got:\n{text}"
         );
     }
 
@@ -266,7 +301,7 @@ mod tests {
     }
 
     #[test]
-    fn init_is_idempotent_when_already_at_v0_2_0_and_refreshes_skills() {
+    fn init_is_idempotent_when_already_current_and_refreshes_skills() {
         let temp = tempdir().expect("tempdir");
         let target = temp.path();
         cmd_init_at(target, "lgs", false, false).expect("init");
@@ -308,242 +343,6 @@ mod tests {
             );
         }
         assert!(target.join("AGENTS.md").is_file());
-    }
-
-    #[test]
-    fn migrates_pre_spel_scaffold_toml() {
-        let temp = tempdir().expect("tempdir");
-        let target = temp.path();
-        // Pre-spel: no [repos.spel], legacy [repos.lez] with url field.
-        let seed = r#"# user comment
-[scaffold]
-version = "0.1.0"
-
-[repos.lez]
-url = "https://example.com/lez.git"
-source = "https://example.com/lez.git"
-path = ""
-pin = "abc"
-
-[wallet]
-home_dir = ".scaffold/wallet"
-"#;
-        fs::write(target.join("scaffold.toml"), seed).expect("seed");
-
-        cmd_init_at(target, "lgs", false, false).expect("migrate");
-
-        let after = fs::read_to_string(target.join("scaffold.toml")).unwrap();
-        assert!(
-            after.contains("# user comment"),
-            "comments preserved; got:\n{after}"
-        );
-        assert!(
-            after.contains("version = \"0.2.0\""),
-            "version bumped; got:\n{after}"
-        );
-        assert!(
-            after.contains("[repos.spel]"),
-            "spel appended; got:\n{after}"
-        );
-        assert!(!after.contains("url ="), "url stripped; got:\n{after}");
-        // Re-parse must succeed.
-        parse_config(&after).expect("re-parse migrated config");
-    }
-
-    #[test]
-    fn migrates_basecamp_pin_and_modules() {
-        let temp = tempdir().expect("tempdir");
-        let target = temp.path();
-        let seed = r#"[scaffold]
-version = "0.1.1"
-
-[repos.lez]
-source = "u"
-pin = "abc"
-
-[repos.spel]
-source = "v"
-pin = "def"
-
-[basecamp]
-pin = "deadbeef"
-source = "https://github.com/logos-co/logos-basecamp"
-lgpm_flake = "github:logos-co/logos-package-manager/cafef00dcafef00dcafef00dcafef00dcafef00d#cli"
-port_base = 60000
-port_stride = 10
-
-[basecamp.modules.foo]
-flake = "path:./foo"
-role = "project"
-
-[basecamp.modules.bar]
-flake = "github:owner/bar/abc#lgx"
-role = "dependency"
-
-[wallet]
-home_dir = ".scaffold/wallet"
-"#;
-        fs::write(target.join("scaffold.toml"), seed).expect("seed");
-
-        cmd_init_at(target, "lgs", false, false).expect("migrate");
-        let after = fs::read_to_string(target.join("scaffold.toml")).unwrap();
-
-        // Re-parse must succeed and surface the new shape.
-        let cfg = parse_config(&after).expect("re-parse migrated config");
-        let bc = cfg.basecamp_repo.expect("basecamp present");
-        assert_eq!(bc.pin, "deadbeef");
-        assert_eq!(bc.attr, BASECAMP_ATTR);
-        let lgpm = cfg.lgpm_repo.expect("lgpm present");
-        assert_eq!(lgpm.pin, "cafef00dcafef00dcafef00dcafef00dcafef00d");
-        assert_eq!(lgpm.attr, "cli");
-        assert_eq!(cfg.modules.len(), 2);
-        assert!(cfg.modules.contains_key("foo"));
-        assert!(cfg.modules.contains_key("bar"));
-        // [basecamp] runtime config preserved.
-        let runtime = cfg.basecamp.expect("basecamp runtime present");
-        assert_eq!(runtime.port_base, 60000);
-        assert_eq!(runtime.port_stride, 10);
-        // Old keys gone.
-        assert!(
-            !after.contains("lgpm_flake"),
-            "lgpm_flake removed; got:\n{after}"
-        );
-        assert!(
-            !after.contains("[basecamp.modules"),
-            "basecamp.modules removed; got:\n{after}"
-        );
-    }
-
-    #[test]
-    fn migration_handles_unparseable_lgpm_flake() {
-        let temp = tempdir().expect("tempdir");
-        let target = temp.path();
-        let seed = r#"[scaffold]
-version = "0.1.1"
-
-[repos.lez]
-source = "u"
-pin = "abc"
-
-[repos.spel]
-source = "v"
-pin = "def"
-
-[basecamp]
-pin = "deadbeef"
-source = "https://example.com/basecamp"
-lgpm_flake = "not-a-flake-ref"
-
-[wallet]
-home_dir = ".scaffold/wallet"
-"#;
-        fs::write(target.join("scaffold.toml"), seed).expect("seed");
-        cmd_init_at(target, "lgs", false, false).expect("migrate");
-
-        let after = fs::read_to_string(target.join("scaffold.toml")).unwrap();
-        let cfg = parse_config(&after).expect("re-parse");
-        let lgpm = cfg.lgpm_repo.expect("lgpm present");
-        // Default pin written in place.
-        assert_eq!(lgpm.pin, DEFAULT_LGPM_PIN);
-    }
-
-    #[test]
-    fn migrates_repos_lssa_to_repos_lez() {
-        let temp = tempdir().expect("tempdir");
-        let target = temp.path();
-        let seed = format!(
-            r#"# preserved comment
-[scaffold]
-version = "0.1.0"
-
-[repos.lssa]
-source = "{}"
-pin = "{}"
-
-[repos.spel]
-source = "{}"
-pin = "{}"
-
-[wallet]
-home_dir = ".scaffold/wallet"
-"#,
-            LEZ_SOURCE, DEFAULT_LEZ.sha, SPEL_SOURCE, DEFAULT_SPEL.sha,
-        );
-        fs::write(target.join("scaffold.toml"), seed).expect("seed");
-        cmd_init_at(target, "lgs", false, false).expect("migrate");
-
-        let after = fs::read_to_string(target.join("scaffold.toml")).unwrap();
-        assert!(after.contains("# preserved comment"), "{after}");
-        assert!(after.contains("[repos.lez]"), "{after}");
-        assert!(!after.contains("[repos.lssa]"), "{after}");
-        let cfg = parse_config(&after).expect("re-parse");
-        assert_eq!(cfg.lez.source, LEZ_SOURCE);
-        assert_eq!(cfg.lez.pin, DEFAULT_LEZ.sha);
-    }
-
-    #[test]
-    fn migration_drops_stale_lssa_when_lez_present() {
-        let temp = tempdir().expect("tempdir");
-        let target = temp.path();
-        let seed = format!(
-            r#"[scaffold]
-version = "0.1.0"
-
-[repos.lez]
-source = "{}"
-pin = "{}"
-
-[repos.lssa]
-source = "stale"
-pin = "deadbeef"
-
-[repos.spel]
-source = "{}"
-pin = "{}"
-
-[wallet]
-home_dir = ".scaffold/wallet"
-"#,
-            LEZ_SOURCE, DEFAULT_LEZ.sha, SPEL_SOURCE, DEFAULT_SPEL.sha,
-        );
-        fs::write(target.join("scaffold.toml"), seed).expect("seed");
-        cmd_init_at(target, "lgs", false, false).expect("migrate");
-
-        let after = fs::read_to_string(target.join("scaffold.toml")).unwrap();
-        assert!(!after.contains("[repos.lssa]"), "{after}");
-        assert!(!after.contains("stale"), "{after}");
-        let cfg = parse_config(&after).expect("re-parse");
-        assert_eq!(cfg.lez.source, LEZ_SOURCE);
-        assert_eq!(cfg.lez.pin, DEFAULT_LEZ.sha);
-    }
-
-    #[test]
-    fn migration_strips_url_only_when_no_other_changes_needed() {
-        let temp = tempdir().expect("tempdir");
-        let target = temp.path();
-        let seed = format!(
-            r#"[scaffold]
-version = "0.1.1"
-
-[repos.lez]
-url = "{}"
-source = "{}"
-pin = "{}"
-
-[repos.spel]
-source = "{}"
-pin = "{}"
-
-[wallet]
-home_dir = ".scaffold/wallet"
-"#,
-            LEZ_SOURCE, LEZ_SOURCE, DEFAULT_LEZ.sha, SPEL_SOURCE, DEFAULT_SPEL.sha,
-        );
-        fs::write(target.join("scaffold.toml"), seed).expect("seed");
-        cmd_init_at(target, "lgs", false, false).expect("migrate");
-        let after = fs::read_to_string(target.join("scaffold.toml")).unwrap();
-        assert!(!after.contains("url ="), "url stripped; got:\n{after}");
-        parse_config(&after).expect("re-parse");
     }
 
     #[test]
@@ -615,17 +414,8 @@ home_dir = ".scaffold/wallet"
         // be reverted by hand.
         let temp = tempdir().expect("tempdir");
         let target = temp.path();
-        let original = r#"[scaffold]
-version = "0.1.0"
-
-[repos.lez]
-source = "https://example.com/lez.git"
-pin = "abc"
-
-[wallet]
-home_dir = ".scaffold/wallet"
-"#;
-        fs::write(target.join("scaffold.toml"), original).expect("seed");
+        let original = v0_2_0_toml();
+        fs::write(target.join("scaffold.toml"), &original).expect("seed");
 
         cmd_init_at(target, "lgs", false, false).expect("migrate");
 
@@ -639,7 +429,7 @@ home_dir = ".scaffold/wallet"
 
         let after = fs::read_to_string(target.join("scaffold.toml")).expect("read");
         assert!(
-            after.contains("0.2.0"),
+            after.contains("0.3.0"),
             "scaffold.toml migrated; got:\n{after}"
         );
     }
@@ -650,17 +440,8 @@ home_dir = ".scaffold/wallet"
         // smallest possible filesystem footprint.
         let temp = tempdir().expect("tempdir");
         let target = temp.path();
-        let original = r#"[scaffold]
-version = "0.1.0"
-
-[repos.lez]
-source = "https://example.com/lez.git"
-pin = "abc"
-
-[wallet]
-home_dir = ".scaffold/wallet"
-"#;
-        fs::write(target.join("scaffold.toml"), original).expect("seed");
+        let original = v0_2_0_toml();
+        fs::write(target.join("scaffold.toml"), &original).expect("seed");
 
         cmd_init_at(target, "lgs", false, true).expect("migrate");
 
@@ -677,17 +458,8 @@ home_dir = ".scaffold/wallet"
         // or a hand-curated snapshot). Refuse instead and surface both ways out.
         let temp = tempdir().expect("tempdir");
         let target = temp.path();
-        let original = r#"[scaffold]
-version = "0.1.0"
-
-[repos.lez]
-source = "https://example.com/lez.git"
-pin = "abc"
-
-[wallet]
-home_dir = ".scaffold/wallet"
-"#;
-        fs::write(target.join("scaffold.toml"), original).expect("seed");
+        let original = v0_2_0_toml();
+        fs::write(target.join("scaffold.toml"), &original).expect("seed");
         // Pre-existing .bak that must NOT be clobbered.
         let prior_backup = b"prior backup content the user wants to keep";
         fs::write(target.join("scaffold.toml.bak"), prior_backup).expect("seed bak");
@@ -712,7 +484,7 @@ home_dir = ".scaffold/wallet"
         cmd_init_at(target, "lgs", false, true).expect("migrate with --no-backup");
         let after = fs::read_to_string(target.join("scaffold.toml")).expect("read");
         assert!(
-            after.contains("0.2.0"),
+            after.contains("0.3.0"),
             "no-backup form must still migrate; got:\n{after}"
         );
     }
@@ -723,17 +495,8 @@ home_dir = ".scaffold/wallet"
         // untouched and not create the .bak side file either.
         let temp = tempdir().expect("tempdir");
         let target = temp.path();
-        let original = r#"[scaffold]
-version = "0.1.0"
-
-[repos.lez]
-source = "https://example.com/lez.git"
-pin = "abc"
-
-[wallet]
-home_dir = ".scaffold/wallet"
-"#;
-        fs::write(target.join("scaffold.toml"), original).expect("seed");
+        let original = v0_2_0_toml();
+        fs::write(target.join("scaffold.toml"), &original).expect("seed");
 
         cmd_init_at(target, "lgs", true, false).expect("dry-run migrate");
 

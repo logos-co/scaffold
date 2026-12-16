@@ -9,7 +9,7 @@
 3. Support native token topup for wallet operations on local and DevNet environments. *(Localnet and test nodes only. See R1.)*
 4. Deploy command auto-discovers program binaries by matching program names across scaffold's deterministic `target/riscv-guest-docker/` output, the canonical workspace `target/riscv-guest/` layout, the sub-crate `methods/target/` compatibility layout, and `methods/guest/target/` (`cargo risczero build` / spel `make build`), so non-template projects deploy without `--program-path`. Deterministic `docker/` output ranks first only in the root the project kind owns (`target/riscv-guest-docker/` for `default`, `methods/guest/target/` for `spel`).
 5. Build command auto-compiles `methods/Cargo.toml` when present, so projects whose parent workspace excludes the Risc0 guest crate produce guest binaries via `lgs build` without a separate `cargo build --manifest-path methods/Cargo.toml`. *(This is now the `[build].guest = "local"` path. The default is the container build in #10, and spel projects build through `make build`. See R2.)*
-6. Deploy outputs the deployed program's on-chain ID (the risc0 image ID) for every successful submission, in both the human-readable output and the `--json` output, so users can hand the value to a client without rerunning a separate inspection tool. The value is computed locally from the submitted ELF; on-chain inclusion verification is future work and depends on LEZ exposing deploy receipts.
+6. *(The ID is now the program's on-chain address from `spel deploy`, not a local image ID. See R12.)* Deploy outputs the deployed program's on-chain ID (the risc0 image ID) for every successful submission, in both the human-readable output and the `--json` output, so users can hand the value to a client without rerunning a separate inspection tool. The value is computed locally from the submitted ELF; on-chain inclusion verification is future work and depends on LEZ exposing deploy receipts.
 7. *(Location and pins revised. See R3.)* Scaffold vendors the `spel` CLI per project — clones `logos-co/spel` to a project-local path, pinned via `[repos.spel]` in `scaffold.toml`, and builds it during `setup` — mirroring the LEZ vendoring pattern. `deploy` invokes the project-local binary; no global `spel` install is required. The default spel pin is selected so spel itself vendors the same LEZ commit scaffold pins; `doctor` enforces this alignment at runtime by inspecting `spel-cli/Cargo.toml` and warning if spel's vendored LEZ diverges from `DEFAULT_LEZ_PIN`.
 8. `logos-scaffold spel -- <args...>` (and the `lgs spel -- <args...>` alias) proxies trailing arguments to the project-vendored `spel` binary, so any spel command (`inspect`, `pda`, `generate-idl`, etc.) runs against the project's pinned version without a global install. Exit codes are forwarded.
 9. `logos-scaffold deploy --json` output is a pure JSON object on stdout — no command-echo, no informational text — and absent values are omitted from the object rather than emitted as `null`. Consumers can pipe directly to `jq` and test field presence with `has(...)`. Subprocess command-echoes and progress messages stay off the JSON channel. Two shapes by code path: `--program-path … --json` emits a bare object `{"status":"submitted","program":...,"tx"?:...,"program_id"?:...}`; auto-discovery `--json` emits `{"deploys":[<entry>,...]}` with one entry per attempted program. Failed entries replace `program_id` with `error`. Auto-discovery exit code is non-zero when any entry failed; the JSON object is still emitted so consumers can inspect partial results.
@@ -54,7 +54,7 @@
 - Logos Core DevEx for overall developer journey alignment and terminology.
 - Logos Blockchain and Logos Execution Environment for functionality.
 - Wallet Module for interactions with Logos Execution Environment.
-- `logos-co/spel` CLI — vendored per project at a pinned commit (`DEFAULT_SPEL`; was tag `v0.2.0-rc.5` when written, now `v0.7.0`, see R3); supplies the `spel program-id` output that `deploy` parses for the program ID.
+- `logos-co/spel` CLI — vendored per project at a pinned commit (`DEFAULT_SPEL`; was tag `v0.2.0-rc.5` when written, now `v0.8.1`, see R3 and R11); `deploy` runs its `spel deploy`, which prints the program's address (R12).
 
 #### Runtime Dependencies
 
@@ -71,9 +71,9 @@
 
 ### Functionality
 
-1. `lgs run` collapses the inner-loop sequence — build → IDL build → ensure-localnet → wallet topup → deploy → optional post-deploy hooks — into one command. Every step's failure aborts the pipeline with a numbered step header (`[3/N] …`) so the failing phase is unambiguous in console output. Step ordering is fixed, but a run profile may opt out of the two steps a project can own itself: `topup = false` skips wallet topup and `deploy = false` skips deploy. A skipped step keeps its slot and prints a header saying it was skipped, so the pipeline shape stays visible and step numbers do not shift.
-2. Source edits drive fresh on-chain program identity automatically: when the guest ELF changes, its risc0 image ID changes, and the new program's storage starts empty. Scaffold relies on this for the default cycle and adds no per-run reset.
-3. Post-deploy hooks: `[run].post_deploy` is a list of shell commands executed in order via `sh -c` with `cwd` set to the project root. Hooks see a documented env contract: `SEQUENCER_URL`, `NSSA_WALLET_HOME_DIR` and `LEE_WALLET_HOME_DIR` (the same wallet home under both the pre-v0.2.0 and v0.2.0 LEZ names), `SCAFFOLD_PROJECT_ROOT`, `SCAFFOLD_IDL_DIR`, `SCAFFOLD_TOPUP_SKIPPED` and `SCAFFOLD_DEPLOY_SKIPPED` (`1`/`0`, always set, reporting whether each step ran on this invocation *for any reason* — a config knob such as `topup = false` / `deploy = false`, or deploy's own unchanged-inputs dedup — not whether a knob was set), plus single-program shortcuts `SCAFFOLD_PROGRAM_ID` / `SCAFFOLD_GUEST_BIN` (set only when exactly one program is deployable).
+1. *(The separate IDL step is gone; see R14.)* `lgs run` collapses the inner-loop sequence — build → IDL build → ensure-localnet → wallet topup → deploy → optional post-deploy hooks — into one command. Every step's failure aborts the pipeline with a numbered step header (`[3/N] …`) so the failing phase is unambiguous in console output. Step ordering is fixed, but a run profile may opt out of the two steps a project can own itself: `topup = false` skips wallet topup and `deploy = false` skips deploy. A skipped step keeps its slot and prints a header saying it was skipped, so the pipeline shape stays visible and step numbers do not shift.
+2. *(Every deploy now creates a program at a new address, changed or not; `run` skips the deploy when nothing changed. See R12.)* Source edits drive fresh on-chain program identity automatically: when the guest ELF changes, its risc0 image ID changes, and the new program's storage starts empty. Scaffold relies on this for the default cycle and adds no per-run reset.
+3. *(Env contract revised; see R14.)* Post-deploy hooks: `[run].post_deploy` is a list of shell commands executed in order via `sh -c` with `cwd` set to the project root. Hooks see a documented env contract: `SEQUENCER_URL`, `NSSA_WALLET_HOME_DIR` and `LEE_WALLET_HOME_DIR` (the same wallet home under both the pre-v0.2.0 and v0.2.0 LEZ names), `SCAFFOLD_PROJECT_ROOT`, `SCAFFOLD_IDL_DIR`, `SCAFFOLD_TOPUP_SKIPPED` and `SCAFFOLD_DEPLOY_SKIPPED` (`1`/`0`, always set, reporting whether each step ran on this invocation *for any reason* — a config knob such as `topup = false` / `deploy = false`, or deploy's own unchanged-inputs dedup — not whether a knob was set), plus single-program shortcuts `SCAFFOLD_PROGRAM_ID` / `SCAFFOLD_GUEST_BIN` (set only when exactly one program is deployable).
 4. CLI overrides: `--post-deploy <cmd>` (repeatable) replaces `[run].post_deploy` for one invocation. `--no-post-deploy` skips hooks entirely. The two flags conflict and are rejected at clap parse time.
 5. Localnet reuse: if a managed sequencer is already running, the run reuses it. If the configured port is held by an unrelated process, the run aborts with a diagnostic naming the foreign PID.
 6. Topup safety: a wallet-topup confirmation timeout aborts before deploy so the developer is never left wondering whether deploy used a half-funded wallet.
@@ -103,14 +103,13 @@
 ### + (Privacy, Anonymity, Censorship-Resistance)
 
 - Hooks run locally with the developer's own wallet; no network egress beyond what the deploy step already needs.
-- Post-deploy hooks have direct access to the deployer's wallet home via `NSSA_WALLET_HOME_DIR` and `LEE_WALLET_HOME_DIR`. Hooks are user-authored and trusted — same threat model as `scaffold.toml` itself.
+- Post-deploy hooks have direct access to the deployer's wallet home via `LEE_WALLET_HOME_DIR` (and its password via `LEE_WALLET_PASSWORD`). Hooks are user-authored and trusted — same threat model as `scaffold.toml` itself.
 
 ### Dependencies
 
 #### Internal Dependencies
 
 - `cmd_build_shortcut` for the build phase.
-- `build_idl_for_current_project` for IDL generation (SPEL projects generate their IDL inside `build`; only legacy `lez-framework` projects run it as a separate step, and `default` projects skip it).
 - `cmd_localnet` (start) for localnet lifecycle when no managed sequencer is already running.
 - `cmd_wallet_topup_inner` for the topup phase.
 - `cmd_deploy` for deploy submission and `extract_program_id` for image-ID extraction.
@@ -170,14 +169,14 @@
 ### Supportability
 
 1. `logos-scaffold doctor` gains a basecamp section when `.scaffold/basecamp/` exists, covering binary presence, profile integrity, and installed-module state. *(These checks live in `basecamp doctor`. See R10.)*
-2. Basecamp and `lgpm` pinned commits are explicit in `scaffold.toml`, and the defaults move as a set: scaffold's default `lgpm` rev is the one the pinned basecamp release locks, because the app embeds that same package-manager library to read what `lgpm` installed. Scaffold supports one basecamp release at a time (currently 0.3.0): `setup` moves a project still on a retired *default* pin set (and captured default companion flakes) to the current one and says so; any pin that is not exactly one of scaffold's retired defaults is kept until the user edits both and re-runs `setup`. A deliberate pin to a retired default is moved too — scaffold cannot tell it from a left-behind one.
+2. Basecamp and `lgpm` pinned commits are explicit in `scaffold.toml`, and the defaults move as a set: scaffold's default `lgpm` rev is the one the pinned basecamp release locks, because the app embeds that same package-manager library to read what `lgpm` installed. Scaffold supports one basecamp release at a time (currently 0.4.0-rc.3): `setup` moves a project still on a retired *default* pin set (and captured default companion flakes) to the current one and says so; any pin that is not exactly one of scaffold's retired defaults is kept until the user edits both and re-runs `setup`. A deliberate pin to a retired default is moved too — scaffold cannot tell it from a left-behind one.
 3. `.scaffold/state/basecamp.state` is plain-text and line-oriented, matching existing scaffold state conventions.
 4. Dogfooding scenarios (`B1`–`B4` in `DOGFOODING.md`) cover setup, single-instance, multi-instance p2p, and clean-slate behaviors. *(Now the `BCSETUP`, `BCMOD` and `BCLAUNCH` scenarios in `.dogfooding/features/`. See R10.)*
 5. `build-portable`'s manual load-into-AppImage step is explicit: scaffold stages browsable symlinks under `.scaffold/basecamp/portable/` but does not know or auto-feed the AppImage's install dialog. The AppImage lifecycle is intentionally outside scaffold's scope — see ADR "AppImage Path is Outside Scaffold's Scope".
 6. Known limitation: multi-sub-flake projects must unify transitive `logos-module-builder` references via `inputs.<dep>.inputs.logos-module-builder.follows = "logos-module-builder"`. Without it, `install` can fail via the overridden sibling's lock even when a direct `nix build` succeeds. Documented fully in `docs/basecamp-module-requirements.md`; expected to become obsolete once upstream `logos-module-builder` scaffolding emits this `follows` automatically.
 7. Assumption notes from Usability 7 are printed to stderr (not the captured log), so pasting them into a bug report is straightforward.
 8. `scaffold.toml` diffs in version control surface module-identity changes as explicit, reviewable edits — same footing as any other project config change.
-9. Known limitation: modules must be packaged by `logos-module-builder` 0.3.0 (or `nix-bundle-lgx` against the same SDK set) — scaffold supports basecamp 0.3.0 only. The pinned `lgpm` validates package structure and Merkle content hashes on install, which tutorial-era `.lgx` files do not carry; `install` surfaces that as a targeted hint rather than a bare exit status. Scaffold deliberately does not pass `--allow-unsigned` to work around it — that would disable the same validation basecamp itself performs.
+9. Known limitation: modules must be packaged by `logos-module-builder` 0.4.0, which matches the SDK set (or `nix-bundle-lgx` against the same SDK set); scaffold supports basecamp 0.4.2 only. The pinned `lgpm` validates package structure and Merkle content hashes on install under every signature policy, which tutorial-era `.lgx` files do not carry; `install` surfaces that as a targeted hint rather than a bare exit status. Basecamp re-hashes installed packages before loading them, so nothing may edit a profile's installed module files after `install`.
 
 ### + (Privacy, Anonymity, Censorship-Resistance)
 
@@ -316,6 +315,45 @@ marked *(Superseded …)* or *(… See R#)* above is governed by the matching en
   `scaffold.toml.bak` unless `--no-backup` is passed.
 - **A9.** `completions <bash|zsh>` prints completion scripts for both binary names. Global
   `-q`/`--quiet` (or `LOGOS_SCAFFOLD_QUIET=1`) suppresses echoed external commands.
+
+## FURPS+ — Revisions (scaffold 0.6.0, the LEZ 0.4 stack)
+
+Scaffold 0.6.0 supports one release stack: LEZ `v0.4.1` (on Logos Blockchain 0.4), spel
+`v0.8.1` and basecamp `0.4.2` (ADR "Scaffold Supports One Release Stack"). These revisions
+amend the requirements above; where they conflict, these win.
+
+- **R11. Pins and migration.** R3's defaults are now spel `v0.8.1` and LEZ `v0.4.1`; the
+  alignment rule is unchanged. `scaffold.toml` moves to schema `0.3.0`, and `init` re-pins a
+  `0.2.0` file onto the stack (R9's pre-0.2.0 migration is gone: such files are refused with a
+  pointer to scaffold 0.5.x). `basecamp setup` no longer rewrites retired pin sets.
+- **R12. Deploy (Functionality 4, 6, 9; replaces A4).** `deploy` runs the vendored
+  `spel deploy <binary> --fee-payer <default wallet>` per program, which uploads it through
+  LEZ's `program_loader` and waits for every transaction. `program_id` is the deployed
+  program's address (its header account, base58) — not a locally computed image ID — and is
+  recorded in `.scaffold/state/deployments.json`. `--json` always emits
+  `{"deploys":[…]}`, `--program-path` included, and a successful entry's `status` is
+  `deployed`. spel projects' guests are discovered under `guest/src/bin` and built into
+  `guest/target/` (spel 0.8's layout). There is no pacing.
+- **R13. Wallet (R4).** The project wallet is non-interactive: scaffold passes the storage
+  password as `LEE_WALLET_PASSWORD` (default empty, so a local dev wallet is unencrypted and
+  the template's runners open it without a prompt; `LOGOS_SCAFFOLD_WALLET_PASSWORD` sets
+  one). `setup` imports the localnet's genesis-funded dev account and creates a fresh public
+  account as the project default; neither needs a running sequencer. `wallet topup`
+  transfers from the dev account (`auth-transfer send`), since LEZ 0.4 has no faucet.
+- **R14. `lgs run`.** The pipeline is build → localnet → topup → deploy → hooks; SPEL
+  projects generate their IDL inside build, so the separate IDL step is gone. Hooks no longer
+  get `NSSA_WALLET_HOME_DIR` or `SCAFFOLD_IDL_DIR`; `SCAFFOLD_PROGRAM_ID` is the deployed
+  address.
+- **R15. Localnet.** The sequencer runs from a project-local home
+  (`.scaffold/localnet/home`) with 2 s blocks; `[localnet].port` reaches both the sequencer
+  and the wallet config. The chain never lives in the LEZ checkout.
+- **R16. Test nodes (A2).** Test nodes run from `<work dir>/home`. Genesis seeding takes
+  `lgs-state-snapshot/2` — public accounts by initial key (`key`) and private accounts by
+  address — and `state export` is gone (account reads carry no keys). Block summaries
+  classify user transactions by their fee declaration; the clock is the single clock program
+  account.
+- **Retired:** A1 (circuits as project configuration — LEZ provisions its own), A4 (paced
+  deploys), A5 (`setup --prebuilt`), `build client`, and the `lez-framework` kind.
 
 ## FURPS+ — `lgs tui`
 

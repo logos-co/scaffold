@@ -13,7 +13,7 @@ use crate::testnode::client::{
 use crate::testnode::pins::{
     doctor_test_node, prepare_test_node, resolve_test_node_pins, PinOverrides,
 };
-use crate::testnode::state::{export_state_snapshot, seed_state, StateSchema};
+use crate::testnode::state::{seed_state, StateSchema};
 use crate::testnode::{
     acquire_run_slot, resolve_node_dir, run_with_test_node_with_block_timing, stop_node_in_dir,
     BlockTimingOverrides, PortSelection, TestNode, TestNodeConfig,
@@ -141,12 +141,6 @@ pub(crate) enum TestNodeAction {
         project: Option<PathBuf>,
         json: bool,
     },
-    StateExport {
-        url: String,
-        account_ids: Vec<String>,
-        output: PathBuf,
-        json: bool,
-    },
     StateSeed {
         project: Option<PathBuf>,
         input: PathBuf,
@@ -168,16 +162,17 @@ fn print_account_value(account_id: &str, value: &AccountValue) {
         AccountValue::Present {
             balance,
             nonce,
-            program_owner,
-            data,
+            actor_states,
             data_len,
             ..
         } => {
             println!("  state: present");
             println!("  balance: {balance}");
             println!("  nonce: {nonce}");
-            println!("  program_owner: {program_owner}");
-            println!("  data ({data_len} bytes, base64): {data}");
+            println!("  actor states ({data_len} bytes):");
+            for (program, state) in actor_states {
+                println!("    {program}: {state}");
+            }
         }
         AccountValue::Missing => println!("  state: missing (never written)"),
         AccountValue::DecodeError { message, .. } => {
@@ -199,7 +194,13 @@ fn print_block_info(info: &BlockInfo) {
             "  tx {} ({:?}{})",
             tx.hash,
             tx.kind,
-            if tx.is_clock { ", clock" } else { "" }
+            if tx.is_clock {
+                ", clock"
+            } else if tx.is_user {
+                ", user"
+            } else {
+                ", system"
+            }
         );
     }
     if !info.fully_parsed {
@@ -344,11 +345,6 @@ pub(crate) fn cmd_test_node(action: TestNodeAction) -> DynResult<()> {
                     pins.checkout_ownership
                 );
                 println!("sequencer binary: {}", pins.sequencer_binary.display());
-                println!(
-                    "circuits version: {} ({:?})",
-                    pins.circuits_version, pins.circuits_version_origin
-                );
-                println!("circuits path: {}", pins.circuits_path.display());
             }
             Ok(())
         }
@@ -376,11 +372,6 @@ pub(crate) fn cmd_test_node(action: TestNodeAction) -> DynResult<()> {
                 println!(
                     "  sequencer binary: {}",
                     prepared.sequencer_binary.display()
-                );
-                println!(
-                    "  circuits: v{} at {}",
-                    prepared.circuits_version,
-                    prepared.circuits_path.display()
                 );
             }
             Ok(())
@@ -823,34 +814,6 @@ pub(crate) fn cmd_test_node(action: TestNodeAction) -> DynResult<()> {
                     schema.private_account_fields.join(", ")
                 );
                 println!("config keys: {}", schema.config_keys.join(", "));
-            }
-            Ok(())
-        }
-        TestNodeAction::StateExport {
-            url,
-            account_ids,
-            output,
-            json,
-        } => {
-            let snapshot = export_state_snapshot(&url, &account_ids, None, &output)?;
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "snapshot": output.display().to_string(),
-                        "format": snapshot.format,
-                        "public_account_count": snapshot.public_accounts.len(),
-                    }))?
-                );
-            } else {
-                println!("state snapshot written");
-                println!("  file: {}", output.display());
-                println!("  format: {}", snapshot.format);
-                println!("  public accounts: {}", snapshot.public_accounts.len());
-                println!(
-                    "  note: the RPC exposes public balances only; for full-fidelity state, \
-                     stop the node with --preserve-work-dir and seed from its state directory."
-                );
             }
             Ok(())
         }

@@ -81,6 +81,13 @@ their `paths:` filters.
 - Dependencies (LEZ, spel, basecamp, lgpm) are pinned by commit in
   `scaffold.toml` and resolved under a cache root at runtime. Do not hardcode
   checkout paths.
+- Scaffold supports exactly one release stack, pinned in `src/constants.rs`
+  (ADR "Scaffold Supports One Release Stack"). Do not add compatibility code
+  for older LEZ, spel or basecamp releases. Everything scaffold knows about the
+  pinned LEZ (paths, build args, the sequencer home, the wallet config, the dev
+  funder) lives in `src/lez.rs`. Moving to a new stack means bumping the pins,
+  bumping `SCAFFOLD_TOML_SCHEMA_VERSION`, and teaching `src/migrate.rs` the
+  previous schema.
 - Project-local binaries are never installed to PATH. Reach them through
   `lgs wallet -- …` and `lgs spel -- …`.
 - Commands that produce machine-readable output take `--json`. Adding output to

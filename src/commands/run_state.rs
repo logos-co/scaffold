@@ -20,11 +20,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::commands::deploy::{discover_deployable_programs, discover_project_binaries};
-use crate::commands::idl::sanitize_file_stem;
 use crate::commands::wallet_support::{
     default_sequencer_http_url_for_project, load_wallet_runtime,
 };
-use crate::constants::{FRAMEWORK_KIND_LEZ_FRAMEWORK, FRAMEWORK_KIND_SPEL};
+use crate::constants::FRAMEWORK_KIND_SPEL;
 use crate::model::Project;
 use crate::state::read_localnet_state;
 use crate::DynResult;
@@ -58,7 +57,7 @@ pub(crate) fn compute_program_hashes(project: &Project) -> DynResult<BTreeMap<St
     let mut out = BTreeMap::new();
     // `discover_deployable_programs` errors when the bin dir is missing or
     // unreadable; surfacing that beats silently hashing "no programs".
-    let programs = discover_deployable_programs(&project.root)?;
+    let programs = discover_deployable_programs(project)?;
     if programs.is_empty() {
         return Ok(out);
     }
@@ -81,13 +80,7 @@ pub(crate) fn compute_program_hashes(project: &Project) -> DynResult<BTreeMap<St
             missing.join(", ")
         );
     }
-    let idl_dir = project.root.join(&project.config.framework.idl.path);
     let cfg_digest = config_digest(project);
-    // Both spel and legacy lez-framework projects require an IDL file at deploy time.
-    let requires_idl = matches!(
-        project.config.framework.kind.as_str(),
-        FRAMEWORK_KIND_LEZ_FRAMEWORK | FRAMEWORK_KIND_SPEL
-    );
 
     for (stem, bin_path) in binaries {
         let mut hasher = Sha256::new();
@@ -96,41 +89,35 @@ pub(crate) fn compute_program_hashes(project: &Project) -> DynResult<BTreeMap<St
         hasher.update(&bin_bytes);
         // Fold a small canonical digest of deploy-affecting config so the
         // cache invalidates when the user switches sequencer port, wallet
-        // home, or IDL path without doing a `--reset`. Without this, a
+        // home, or sequencer without doing a `--reset`. Without this, a
         // run pointed at a different localnet would silently skip deploy
         // and leave the new target empty.
         hasher.update(b"\x00cfg\x00");
         hasher.update(cfg_digest.as_bytes());
-        // Fold the corresponding IDL JSON (if any) into the program's
-        // hash so that an ABI-only edit invalidates the cached deploy
-        // even when the compiled binary is byte-identical. Use the
-        // same name-sanitizer as `build_idl_for_current_project`, since
-        // that's the path the IDL was actually written to: a raw stem
-        // like `my-program` would miss the on-disk `my_program.json`
-        // and bail with a misleading "run `lgs build idl`" error.
-        // spel projects don't use the `<idl-dir>/<stem>.json` convention: the
-        // IDL is a single file at the project root, named by `spel.toml`
-        // (`<project>-idl.json`). Resolving it the scaffold way would bail on
-        // a file that is never written.
-        let idl_path = spel_idl_path(project, &stem)
-            .unwrap_or_else(|| idl_dir.join(format!("{}.json", sanitize_file_stem(&stem))));
-        if idl_path.exists() {
-            let idl_bytes = std::fs::read(&idl_path)
-                .with_context(|| format!("read {} for hashing", idl_path.display()))?;
+        // Fold a SPEL program's IDL (named by `spel.toml`) into its hash so
+        // an ABI-only edit invalidates the cached deploy even when the
+        // compiled binary is byte-identical. Default-template programs have
+        // no IDL. A SPEL IDL is a documented build artefact (`make idl`, run
+        // by `lgs build`); caching a partial digest without it would skip
+        // deploys after later ABI-only edits, so a missing one is an error.
+        if project.config.framework.kind == FRAMEWORK_KIND_SPEL {
+            let Some(idl_path) = spel_idl_path(project, &stem) else {
+                anyhow::bail!(
+                    "spel.toml names no IDL for program `{stem}`; run `lgs build` (it runs \
+                     `make idl`) or delete {} to bypass the deploy cache",
+                    project.root.join(RUN_DEPLOY_STATE_REL).display()
+                );
+            };
+            let idl_bytes = std::fs::read(&idl_path).with_context(|| {
+                format!(
+                    "expected IDL file {} for program `{stem}` is missing; run `lgs build idl` \
+                     first or delete {} to bypass the deploy cache",
+                    idl_path.display(),
+                    project.root.join(RUN_DEPLOY_STATE_REL).display()
+                )
+            })?;
             hasher.update(b"\x00idl\x00");
             hasher.update(&idl_bytes);
-        } else if requires_idl {
-            // For spel and legacy lez-framework projects, the IDL file is a
-            // documented build artifact (`spel.toml`'s IDL, or `<stem>.json`
-            // from `build idl`).
-            // Missing it would mean we cache a partial digest and silently
-            // skip deploys after later ABI-only edits. Bail loudly.
-            anyhow::bail!(
-                "expected IDL file {} for program `{stem}` is missing; \
-                 run `lgs build idl` first or delete {} to bypass the deploy cache",
-                idl_path.display(),
-                project.root.join(RUN_DEPLOY_STATE_REL).display()
-            );
         }
         out.insert(stem, crate::hex(&hasher.finalize()));
     }
@@ -140,7 +127,7 @@ pub(crate) fn compute_program_hashes(project: &Project) -> DynResult<BTreeMap<St
 /// The IDL path declared by a spel project's `spel.toml`, if this is a spel
 /// project and the file names one. Supports both the single-program
 /// (`[program]`) and multi-program (`[programs.<name>]`) shapes.
-fn spel_idl_path(project: &Project, stem: &str) -> Option<std::path::PathBuf> {
+pub(crate) fn spel_idl_path(project: &Project, stem: &str) -> Option<std::path::PathBuf> {
     if project.config.framework.kind != FRAMEWORK_KIND_SPEL {
         return None;
     }
@@ -167,8 +154,8 @@ fn config_digest(project: &Project) -> String {
     let cfg = &project.config;
     let sequencer = resolved_sequencer_addr(project);
     format!(
-        "port={}|wallet={}|idl={}|sequencer={}",
-        cfg.localnet.port, cfg.wallet_home_dir, cfg.framework.idl.path, sequencer
+        "port={}|wallet={}|sequencer={}",
+        cfg.localnet.port, cfg.wallet_home_dir, sequencer
     )
 }
 
@@ -364,27 +351,19 @@ mod tests {
     }
 
     fn make_test_project(root: std::path::PathBuf) -> Project {
-        use crate::model::{
-            Config, FrameworkConfig, FrameworkIdlConfig, LocalnetConfig, RepoRef, RunConfig,
-        };
+        use crate::model::{Config, FrameworkConfig, LocalnetConfig, RepoRef, RunConfig};
         Project {
             root,
             config: Config {
-                version: "0.2.0".to_string(),
+                version: "0.3.0".to_string(),
                 cache_root: ".scaffold/cache".to_string(),
                 lez: RepoRef::default(),
                 spel: RepoRef::default(),
                 basecamp_repo: None,
                 lgpm_repo: None,
                 wallet_home_dir: ".scaffold/wallet".to_string(),
-                circuits: crate::model::CircuitsConfig::default(),
                 framework: FrameworkConfig {
                     kind: "default".to_string(),
-                    version: "0.1.0".to_string(),
-                    idl: FrameworkIdlConfig {
-                        spec: "lssa-idl/0.1.0".to_string(),
-                        path: "idl".to_string(),
-                    },
                 },
                 build: crate::model::BuildConfig::default(),
                 localnet: LocalnetConfig {
@@ -527,29 +506,6 @@ mod tests {
     }
 
     #[test]
-    fn compute_hashes_finds_sanitized_idl_for_dashed_program_name() {
-        // `build_idl_for_current_project` writes the IDL at
-        // `<sanitize_file_stem(stem)>.json` (e.g. `my-program.rs` →
-        // `my_program.json`). The hash lookup must use the same
-        // sanitizer; otherwise lez-framework projects with a `-` in the
-        // program filename bail with a misleading "run `lgs build idl`"
-        // message even though `build idl` ran successfully.
-        let temp = tempfile::tempdir().expect("tempdir");
-        stage_guest_program(temp.path(), "my-program", true);
-        let idl_dir = temp.path().join("idl");
-        std::fs::create_dir_all(&idl_dir).expect("create idl dir");
-        std::fs::write(idl_dir.join("my_program.json"), br#"{"abi": []}"#)
-            .expect("stage sanitized IDL");
-
-        let mut project = make_test_project(temp.path().to_path_buf());
-        project.config.framework.kind = FRAMEWORK_KIND_LEZ_FRAMEWORK.to_string();
-
-        let hashes =
-            compute_program_hashes(&project).expect("must succeed with the sanitized IDL on disk");
-        assert!(hashes.contains_key("my-program"));
-    }
-
-    #[test]
     fn compute_hashes_includes_sequencer_addr_in_digest() {
         // Two project trees identical apart from `wallet_config.json`'s
         // sequencer_addr: hashes must differ. Without the sequencer in the
@@ -569,12 +525,12 @@ mod tests {
         }
         std::fs::write(
             temp_a.path().join(".scaffold/wallet/wallet_config.json"),
-            br#"{"sequencer_addr":"http://127.0.0.1:3040"}"#,
+            br#"{"sequencer":{"sequencer_addr":"http://127.0.0.1:3040"}}"#,
         )
         .unwrap();
         std::fs::write(
             temp_b.path().join(".scaffold/wallet/wallet_config.json"),
-            br#"{"sequencer_addr":"http://10.0.0.1:9999"}"#,
+            br#"{"sequencer":{"sequencer_addr":"http://10.0.0.1:9999"}}"#,
         )
         .unwrap();
 

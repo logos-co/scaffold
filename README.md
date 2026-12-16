@@ -28,17 +28,29 @@ deploys your programs. That is the whole inner loop in one command.
 
 ```console
 $ lgs run
-[1/5] Building...
-[2/5] Building IDL...
-[3/5] Ensuring localnet...
+[1/4] Building...
+[2/4] Ensuring localnet...
 localnet ready (sequencer pid=<pid>)
-[4/5] Topping up wallet...
-[5/5] Deploying programs...
-  program_id: <hex>
+[3/4] Topping up wallet...
+wallet topup complete
+  Address: Public/<your default account>
+  Method: dev funder transfer (10000000000)
+  Network: local sequencer (http://127.0.0.1:3040)
+  Tx: <hash>
+[4/4] Deploying programs...
+OK  my_app deployed
+  Binary: <project>/guest/target/riscv32im-risc0-zkvm-elf/docker/my_app.bin
+  program_id: <address>
+Summary:
+  Succeeded: 1
+  Failed: 0
+  Results:
+    my_app: deployed
 
 Deployed programs:
   my_app
-    Binary: <project>/methods/guest/target/riscv32im-risc0-zkvm-elf/docker/my_app.bin
+    program_id: <address>
+    Binary: <project>/guest/target/riscv32im-risc0-zkvm-elf/docker/my_app.bin
 
 Sequencer: http://127.0.0.1:3040
 ```
@@ -52,7 +64,7 @@ nothing changed. If a step fails, `lgs doctor` reports what is missing.
 
 ## What you get
 
-- `lgs run` chains build, IDL, localnet, wallet topup, and deploy into one command. Add `--watch` to re-run it on every file change.
+- `lgs run` chains build (and, for spel projects, the IDL), localnet, wallet topup, and deploy into one command. Add `--watch` to re-run it on every file change.
 - `lgs localnet` gives each project one long-lived sequencer. It is daemonized, so closing the terminal does not kill it, and its status tells a managed process apart from a stale one or a foreign listener.
 - `lgs test-node` spins up throwaway sequencers for integration tests. Each gets its own port, database, and state, so tests run in parallel without colliding.
 - `lgs basecamp` builds your project's Logos modules and launches them in clean-slate desktop profiles.
@@ -79,8 +91,8 @@ Every command needs these:
 
 Some workflows need more:
 
-- `curl`, used by the first `setup` to fetch the pinned
-  `logos-blockchain-circuits` release
+- risc0's `r0vm` 3.1.0 (the version LEZ v0.4.1 links), for executing and
+  proving programs: `curl -L https://risczero.com/install | bash && rzup install r0vm 3.1.0`
 - Docker and `cargo-risczero`, for the default reproducible guest build
   (`[build].guest = "docker"`). Set `[build].guest = "local"` to use your host
   toolchain instead — no container runtime, but the `program_id` it produces
@@ -88,13 +100,8 @@ Some workflows need more:
   [docs/configuration.md](docs/configuration.md#build--guest-program-build-strategy)
 - For `--template spel` projects, risc0's `cargo-risczero`, which `make build`
   uses to produce the reproducible guest binary:
-  `curl -L https://risc0.com/install | bash && rzup install cargo-risczero 3.0.5`
+  `rzup install cargo-risczero 3.1.0`
 - `nix` with flakes enabled, for `basecamp` subcommands
-
-Circuits are not a manual step. Scaffold downloads the release pinned in
-`[circuits]` into `.scaffold/circuits` the first time a command needs it. Set
-`LOGOS_BLOCKCHAIN_CIRCUITS=<path>` only to point at a checkout you already
-have.
 
 Run `lgs doctor` to check all of this at once. Add `--json` for CI.
 
@@ -175,18 +182,29 @@ lgs setup
 does not touch your `Cargo.toml` or `src/`. Edit `scaffold.toml` if you need
 non-default framework settings, for example `kind = "spel"`.
 
-### Migrate an older scaffolded project
+### Move a project onto a new scaffold release
 
-If `scaffold.toml` predates a section scaffold now requires (for example
-`[repos.spel]`), commands fail with an error pointing at `init`. Migrate with:
+Each scaffold release supports one release stack (see
+[Supported releases](#supported-releases)), and `scaffold.toml`'s schema
+version moves with it. A project made by the previous scaffold fails every
+command with an error pointing at `init`, which migrates it in place:
 
 ```bash
 cd my-existing-project
-lgs init    # appends the missing section to scaffold.toml in place
-lgs setup   # picks up the new section
+lgs init    # re-pins LEZ, spel and basecamp to this release's stack; writes scaffold.toml.bak
+lgs setup   # builds the new pins
 ```
 
-Existing fields are preserved verbatim.
+Comments and unrelated settings are kept. Pins on a fork are left alone, with
+a hint. `init` migrates the previous schema only: a project from an older
+scaffold has to go through that scaffold's `init` first.
+
+`init` moves the configuration, not your code. If the project's `Cargo.toml`
+still depends on the old LEZ, `init` and `lgs doctor` (`project code targets
+the LEZ pin`) say so: port the programs and clients to the new LEZ (its
+`examples/program_deployment` is the reference) or move them into a fresh
+`lgs new` project, then start from a clean chain and wallet with
+`lgs localnet reset --reset-wallet --yes`.
 
 ## Configuration
 
@@ -226,12 +244,11 @@ Scaffold clones and builds the pinned `spel` CLI itself, the same way it
 bootstraps LEZ — you do not install it separately, and a `spel` that happens
 to be on your `PATH` is ignored in favour of the pin.
 
-SPEL turns a Rust module into a LEZ program with `#[lez_program]`,
-`#[instruction]` and `#[account(...)]` macros, generates an IDL from it, and
-gives you a typed CLI that derives PDAs and signs transactions for you.
-`lgs new --template spel` runs `spel init` and layers scaffold's `scaffold.toml`
-and AI skills on top, so `lgs run`, `lgs build client` and `lgs doctor` work
-against the result.
+SPEL generates an IDL from your program's core crate (its message, state and
+event types) and gives you a typed CLI that encodes messages, signs, sends,
+inspects actor state and deploys. `lgs new --template spel` runs `spel init`
+and layers scaffold's `scaffold.toml` and AI skills on top, so `lgs run`,
+`lgs build idl` and `lgs doctor` work against the result.
 
 See the [SPEL docs](https://github.com/logos-co/spel/tree/main/docs) for the
 framework itself, and `skills/spel-template/` here for the scaffold-side
@@ -247,6 +264,12 @@ lgs localnet logs --tail 200
 
 If status reports `ownership: foreign`, another process holds
 `127.0.0.1:3040`. Stop it before starting scaffold's localnet.
+
+A restart replays the whole chain before the sequencer answers (LEZ's
+standalone mode keeps no finalized snapshot), so it takes longer the longer the
+localnet has run: minutes after an hour. `localnet start` waits as long as the
+replay makes progress. If you don't need the history, `lgs localnet reset --yes`
+starts a fresh chain (redeploy afterwards).
 
 If status reports stale state, cycle it:
 
@@ -268,9 +291,23 @@ lgs report --tail 500
 The CLI is Unix-only. Localnet and process/port detection rely on `lsof`, `ps`,
 and `kill`.
 
-Scaffold has a single external dependency,
-[LEZ](https://github.com/logos-blockchain/logos-execution-zone/). It supports
-the standalone sequencer flow only, and does not depend on `logos-blockchain`.
+The local chain is LEZ's standalone sequencer: its settlement to Logos
+Blockchain (Bedrock) is mocked, so you need no blockchain node, indexer or
+Docker to develop against it.
+
+## Supported releases
+
+Each scaffold release supports exactly one release of everything it drives,
+and nothing older:
+
+| Component | Release |
+|---|---|
+| [LEZ](https://github.com/logos-blockchain/logos-execution-zone/) | `v0.4.1` (on Logos Blockchain 0.4) |
+| [SPEL](https://github.com/logos-co/spel) | `v0.8.1` (vendors LEZ `v0.4.1`) |
+| [Basecamp](https://github.com/logos-co/logos-basecamp) | `0.4.2`, with the `lgpm` it locks |
+| risc0 `r0vm` / `cargo-risczero` | `3.1.0` |
+
+`lgs doctor` checks a project against these pins.
 
 ## Example runs
 

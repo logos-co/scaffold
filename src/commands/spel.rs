@@ -69,24 +69,19 @@ mod tests {
     }
 
     /// `Command::env` overrides the inherited value, so an ambient
-    /// `NSSA_WALLET_HOME_DIR`/`LEE_WALLET_HOME_DIR` pointing elsewhere (dogfooding
-    /// scenario RUNNER-001 tells dogfooders to export both) can no longer leave spel on another
-    /// project's wallet — or, with only the legacy name set, on `~/.lee/wallet`.
+    /// `LEE_WALLET_HOME_DIR` pointing elsewhere (dogfooding scenario RUNNER-001 tells
+    /// dogfooders to export it) can no longer leave spel on another project's wallet.
     #[test]
     fn spel_always_gets_the_project_wallet() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join(".scaffold/wallet");
         let mut command = Command::new("spel");
         command.env(
-            "NSSA_WALLET_HOME_DIR",
+            "LEE_WALLET_HOME_DIR",
             "/some/other/project/.scaffold/wallet",
         );
         point_spel_at_project_wallet(&mut command, &home);
         let expected = home.into_os_string();
-        assert_eq!(
-            env_of(&command, "LEE_WALLET_HOME_DIR"),
-            Some(expected.clone())
-        );
-        assert_eq!(env_of(&command, "NSSA_WALLET_HOME_DIR"), Some(expected));
+        assert_eq!(env_of(&command, "LEE_WALLET_HOME_DIR"), Some(expected));
     }
 }

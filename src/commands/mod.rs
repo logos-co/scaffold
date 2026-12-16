@@ -1,8 +1,8 @@
 pub(crate) mod basecamp;
 pub(crate) mod build;
-pub(crate) mod client;
 pub(crate) mod completions;
 pub(crate) mod deploy;
+pub(crate) mod deployments;
 pub(crate) mod doctor;
 pub(crate) mod idl;
 pub(crate) mod init;

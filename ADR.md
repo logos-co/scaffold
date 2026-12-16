@@ -172,6 +172,19 @@ by a dependency bot that treats each repo separately. That is the honest shape o
 the dependency, and the dogfooding spec (`.dogfooding/index.md`) re-opens every
 basecamp scenario when any member of the set changes.
 
+### Addendum: basecamp 0.4.0-rc.3
+
+The 0.4.0 bump kept the rule and loosened one corollary. Basecamp 0.4.0-rc.3
+bundles modules built against several `logos-protocol` revs (module-builder 0.3.0
+through 0.3.3), so "a companion must link exactly basecamp's SDK set" is no longer
+what the release itself does. The companion constraint is now: it exposes `#lgx`,
+passes the pinned `lgpm`'s validation, and loads with only what basecamp bundles.
+That is why `delivery_module` is pinned at `v0.4.0-rc.4` (module-builder 0.3.1)
+and not `rc.5`, which makes the unbundled `rln_module` a required dependency.
+The writer = reader coupling got stronger: basecamp now re-hashes every package
+`lgpm` installed against the `manifest.json` it wrote before loading it, so a
+split pair fails at load even when install succeeded.
+
 ## Scaffold Supports One Basecamp Release
 
 Until 0.2.3 scaffold kept compatibility code for every basecamp generation it
@@ -209,6 +222,11 @@ and the 0.2.x → 0.3.0 research had to re-verify every one before it could be
 trusted or deleted. The cost of the rule is that a user who deliberately stays
 on an older basecamp gets no help from scaffold with its quirks; that user can
 stay on the scaffold release that shipped with it.
+
+Release candidates are not an exception. Scaffold moved to basecamp 0.4.0-rc.3
+(with 0.3.0 added to the retired tables) rather than carrying 0.3.0 and 0.4.0
+side by side until 0.4.0 is final: the `B` series runs against one pin, and the
+final 0.4.0 is a normal pin bump with `0.4.0-rc.3` appended to the retired sets.
 
 ## Sibling `--override-input` Resolves By Declared Input Name
 
@@ -792,3 +810,119 @@ Decisions:
 Tradeoff: `ratatui` (with its `crossterm` backend) becomes a dependency of
 every install. Pinned to 0.29, the last release within the crate's
 `rust-version`.
+
+## Scaffold Supports One Release Stack
+
+Extends "Scaffold Supports One Basecamp Release" from basecamp to every
+pinned dependency, and replaces its retired-pin tables.
+
+Scaffold 0.6 supports exactly one release of each thing it drives, pinned
+together in `src/constants.rs`: LEZ `v0.4.1` (which settles to Logos
+Blockchain 0.4 — its crates are `logos-blockchain` 0.4.0), spel `v0.8.1` (the
+spel release that vendors LEZ `v0.4.1`), and basecamp `0.4.2` with the `lgpm`
+rev it locks. Scaffold carries no code for any other release: no older wallet
+env var names, no flat-vs-nested LEZ checkout layouts, no `initial_accounts`
+wallet configs, no pre-0.4 sequencer CLI. Each such branch came with its own
+docs, tests and dogfooding caveats, and was only ever exercised against the
+pin it was written for.
+
+The pins move as one unit, so the `scaffold.toml` schema moves with them
+(`0.2.0` → `0.3.0`), and `init`'s migration is the single place an existing
+project moves onto a new stack. It re-pins every `[repos.*]` entry whose
+source is scaffold's default, re-pins scaffold-captured companion flakes in
+`[modules.*]`, drops sections the stack no longer uses (`[circuits]`,
+`[framework.idl]`), and leaves forks alone with a hint. Every other command
+refuses an old-schema file with a pointer to `init`. This replaces the
+per-subsystem retired tables (`RETIRED_BASECAMP_PIN_SETS`,
+`RETIRED_DEPENDENCY_FLAKES`, `RETIRED_PREINSTALLED_MODULES`) and the
+`basecamp setup` rewrite: one migration, written once per stack bump, instead
+of a table per dependency consulted at run time. Only the previous schema is
+migrated; an older file gets a pointer to the scaffold release that migrates
+it.
+
+"Supported" means the default pins are what `new` writes, what CI builds, and
+what the dogfooding run exercises. A project may still pin another revision;
+scaffold builds it but makes no promise about it.
+
+## The Localnet Runs Out Of A Project-Local Sequencer Home
+
+LEZ 0.4's `sequencer_service` no longer takes a config file on the command
+line. `setup <home> --config <network.json> --funding-public-key <key>
+--create-channel` creates a *home* (config, channel keys, chain database), and
+`start <home> --rpc-listen-address <addr>` runs from it. Scaffold keeps that
+home at `.scaffold/localnet/home` (test nodes at `<work dir>/home`), set up
+from LEZ's own `networks/local.json` with two changes: 2 s blocks instead of
+15 s, and gossip removed (a single node needs no peers, and gossip would bind
+a QUIC socket on every interface). `localnet reset` deletes the home.
+
+Consequences:
+
+- The chain no longer lives in the shared LEZ checkout (`<lez>/rocksdb`), so
+  two projects on one pin never share a chain and a reset touches only its own
+  project.
+- `[localnet].port` finally works end to end: the RPC address is a start flag,
+  and `setup` writes the same port into the project wallet config. It was a
+  no-op before, because the old sequencer read its port from a clap default and
+  the wallet config was never re-pointed.
+- The sequencer is the `standalone` build: its Bedrock (Logos Blockchain)
+  client is a mock, so a developer machine needs no blockchain node, indexer
+  or Docker. Against a real Bedrock node LEZ needs a funded channel key and the
+  node itself; scaffold does not run one.
+- That mock never finalizes, so the sequencer keeps no finalized snapshot and
+  re-executes every stored block before it serves RPC. A restart takes longer
+  the older the chain (3.5 minutes for an hour of 2 s blocks on 4 CPUs).
+  `localnet start` therefore bounds *inactivity*, not the whole start:
+  `--timeout-sec` is how long the sequencer may go without serving RPC or
+  writing to its log, and a replay in progress is announced and waited for.
+  Killing a healthy replaying sequencer after a fixed deadline was the bug this
+  replaced. 2 s blocks stay: they keep every confirmation in the inner loop
+  fast, and `localnet reset` is the escape hatch when the history is not worth
+  replaying. A finalizing mock upstream would remove the cost.
+- The wallet confirms transactions by polling. LEZ's own settings (30 s or
+  12 s between polls) are sized for a testnet, so `setup` writes 1 s polling
+  into the project wallet config, and re-applies it whenever the config still
+  holds a LEZ default (the wallet writes its defaults itself into a home that
+  has none). A value the developer set is kept.
+
+## Deploys Go Through `spel deploy`
+
+From LEZ 0.3 a program is not a single deployment transaction: it is a chain
+of segment accounts holding the bytecode plus a header account pointing at
+them, and the program is addressed by that header account. The wallet's
+`program-loader deploy` takes every account as an argument, so a caller has to
+create one header and `ceil(len / MAX_SEGMENT_DATA_LEN)` segment accounts,
+count segments from the user ELF inside the risc0 binary, and (from LEZ
+0.4.1) check the loader's caps before paying for anything.
+
+`spel deploy <binary> --fee-payer <account>` does exactly that, checks that
+the header landed, and prints the address. Scaffold already vendors the
+pinned spel, so `deploy` calls it for both templates rather than
+re-implementing the loader protocol: one deploy engine, maintained where the
+loader's caps are known. The address is recorded in
+`.scaffold/state/deployments.json` (spel projects also get it in `spel.toml`,
+which is what `lgs spel -- send` reads) and is what `SCAFFOLD_PROGRAM_ID`
+carries; a risc0 image ID no longer addresses anything. `localnet reset`
+clears the file.
+
+This supersedes "Deploys Are Paced One Program Per Block": a program now goes
+on chain as transactions of at most one 96 KiB segment each (well under the
+1 MiB block cap), and `spel deploy` waits for each to land before sending the
+next, so the pacing is gone.
+
+## Retired With The 0.4 Stack
+
+- **"Circuits Are Pinned Project Configuration"** — LEZ 0.4's circuit crates
+  download their own release at build time (`logos-blockchain-circuits-*-sys`,
+  `prebuilt` feature), so the `[circuits]` table, its downloader and its
+  doctor row are removed, and `init` drops the table.
+- **"Prebuilt Sequencer Binaries Must Verify"** — `setup --prebuilt` downloaded
+  from a release scaffold never published, so it always fell back to a source
+  build. Removed.
+- **The tail-call program-id rewrite in `build`** — LEZ 0.4's tail-call
+  examples take the callee at run time (a deployed program's address is not
+  known at compile time), so there is no constant to rewrite.
+- **`build client` and the `lez-framework` IDL pipeline** — spel 0.8 parks
+  `spel-client-gen` outside its workspace and generates IDL v2 from the
+  program's core crate (`spel generate-idl`, driven by `make idl`).
+  `[framework].kind = "lez-framework"` projects are refused with a porting
+  hint.

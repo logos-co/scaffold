@@ -725,7 +725,6 @@ mod tests {
         bytes.extend_from_slice(&[0xAA; 32]); // prev_block_hash
         bytes.extend_from_slice(&[0xBB; 32]); // hash
         bytes.extend_from_slice(&timestamp.to_le_bytes());
-        bytes.extend_from_slice(&[0xCC; 64]); // signature-ish filler
         bytes.extend_from_slice(&1_u32.to_le_bytes()); // tx count
         bytes.extend_from_slice(embedded_tx);
         bytes
@@ -935,16 +934,19 @@ mod tests {
     /// A Public tx (tag, program_id, one account, one nonce, two
     /// instruction words, one (sig, pk) pair) and its hash.
     fn public_tx_and_hash() -> (Vec<u8>, String) {
+        // A LEZ v0.4 public transaction: empty context, a root call with
+        // two message bytes, no nonces, no fee, no evidence, no witnesses.
         let mut tx = vec![0_u8];
-        tx.extend_from_slice(&[0x11; 32]);
-        tx.extend_from_slice(&1_u32.to_le_bytes());
-        tx.extend_from_slice(&[0x55; 32]);
-        tx.extend_from_slice(&1_u32.to_le_bytes());
-        tx.extend_from_slice(&[0; 16]);
+        for _ in 0..4 {
+            tx.extend_from_slice(&0_u32.to_le_bytes());
+        }
+        tx.extend_from_slice(&[0x55; 64]);
         tx.extend_from_slice(&2_u32.to_le_bytes());
-        tx.extend_from_slice(&[0; 8]);
-        tx.extend_from_slice(&1_u32.to_le_bytes());
-        tx.extend_from_slice(&[0x22; 96]);
+        tx.extend_from_slice(&[1, 2]);
+        tx.extend_from_slice(&0_u32.to_le_bytes());
+        tx.push(0);
+        tx.extend_from_slice(&0_u32.to_le_bytes());
+        tx.extend_from_slice(&0_u32.to_le_bytes());
         let tx_hash = {
             use sha2::{Digest as _, Sha256};
             Sha256::digest(&tx[1..])
