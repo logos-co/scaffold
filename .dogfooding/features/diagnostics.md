@@ -16,7 +16,7 @@ scenarios:
     source: DOGFOODING.md@740e5e9 D5
     depends_on: [BUILD-001]
   - id: DIAG-005
-    title: Shell completions
+    title: Tab completion works without setup
     priority: P2
     provenance: documented
     source: docs/commands.md
@@ -107,22 +107,52 @@ BUILD-001, ideally after a localnet start or a build.
 ### Notes
 Never upload an archive without listing its contents and asking the user.
 
-## DIAG-005 — Shell completions
+## DIAG-005 — Tab completion works without setup
 
 ### Expected
-`completions bash` and `completions zsh` print a completion script to stdout covering both
-`lgs` and `logos-scaffold`. Per-shell install instructions are in `completions <shell> --help`.
+An interactive run of `lgs` (stdin and stderr are terminals, `CI` unset), even just `lgs
+--help`, installs completions for the shell in `$SHELL` where that shell already loads them
+from: bash `~/.local/share/bash-completion/completions/{lgs,logos-scaffold}`, fish
+`~/.config/fish/completions/{lgs,logos-scaffold}.fish`, zsh `_lgs` in oh-my-zsh's
+`completions/` or the first writable directory of zsh's default `fpath`. It prints one line
+naming the file; later runs are silent. Scripts carry a `# logos-scaffold completions
+<version>` stamp (line 2; zsh's line 1 is `#compdef lgs logos-scaffold`). With no writable
+zsh directory it writes nothing and prints a one-time hint to run `lgs completions install`,
+which writes `~/.zfunc/_lgs` and one marked block in `~/.zshrc`; a second `install` changes
+nothing. `LOGOS_SCAFFOLD_NO_AUTO_COMPLETIONS=1`, a non-interactive run, or `CI=1` writes
+nothing. `completions <bash|zsh|fish>` prints the script.
 
 ### Preconditions
-None.
+bash with the bash-completion package; zsh and fish to cover those. A throwaway `HOME`
+(`H=$(mktemp -d)`), and `script` (util-linux) to give the command a terminal. For the zsh
+hint, a user who cannot write any default `fpath` directory (a normal user on Linux).
 
 ### Steps
-1. `"$SCAFFOLD_BIN" completions zsh > /tmp/c.zsh; head -1 /tmp/c.zsh; "$SCAFFOLD_BIN" completions bash > /tmp/c.bash; grep -c -w lgs /tmp/c.bash; grep -c logos-scaffold /tmp/c.bash`
-2. `"$SCAFFOLD_BIN" completions zsh --help | grep -c zfunc`
+1. `for i in 1 2; do script -qec "env -u CI HOME=$H SHELL=/bin/bash $SCAFFOLD_BIN --version" /dev/null; done; ls $H/.local/share/bash-completion/completions; sed -n 2p $H/.local/share/bash-completion/completions/lgs`
+2. In a new interactive bash with `HOME=$H` and bash-completion loaded, type `lgs localnet st`
+   and press Tab, then `logos-scaffold wal` and Tab.
+3. As the normal user with `SHELL=/usr/bin/zsh`: run `script -qec "$SCAFFOLD_BIN --version"
+   /dev/null` twice, then `"$SCAFFOLD_BIN" completions install` twice, `tail -4 ~/.zshrc`, and
+   in a new zsh type `lgs loc` and press Tab.
+4. Fish: as step 1 with `SHELL=/usr/bin/fish`, then
+   `fish -c 'complete -C "lgs loc"; complete -C "logos-scaffold localnet st"'`.
+5. `H2=$(mktemp -d); script -qec "env HOME=$H2 SHELL=/bin/bash LOGOS_SCAFFOLD_NO_AUTO_COMPLETIONS=1 $SCAFFOLD_BIN --version" /dev/null; env HOME=$H2 SHELL=/bin/bash $SCAFFOLD_BIN --version; ls -A $H2`
 
 ### Success criteria
-- Step 1 prints `#compdef lgs logos-scaffold` and two non-zero counts.
-- Step 2 is non-zero: the help carries install instructions.
+- Step 1: the first run prints `lgs: enabled Tab completion for bash (…)`, the second nothing
+  extra; both files exist and line 2 is the version stamp.
+- Step 2 offers `start status stop` and completes `wallet`.
+- Step 3: the first run prints the `lgs completions install` hint, the second nothing; the
+  first `install` reports `~/.zfunc/_lgs` and `(loaded from ~/.zshrc)`, the second `already
+  installed`, and `.zshrc` holds exactly one `# >>> logos-scaffold completions >>>` block;
+  Tab completes `localnet`.
+- Step 4: the first run reports the fish file; both `complete -C` calls list subcommands.
+- Step 5 lists nothing: opted-out and non-interactive runs write nothing.
+
+### Notes
+`$SHELL` is the login shell, not necessarily the one being typed in; `completions install
+--shell <s>` targets another. A completion file scaffold did not write (no stamp) is never
+overwritten: `install` fails naming it.
 
 ## DIAG-006 — doctor checks the wallet's sequencer address
 

@@ -162,7 +162,8 @@ logos-scaffold tui
 ```bash
 logos-scaffold doctor [--json]
 logos-scaffold report [--out PATH] [--tail N]
-logos-scaffold completions <bash|zsh>
+logos-scaffold completions install [--shell bash|zsh|fish] [--dry-run]
+logos-scaffold completions <bash|zsh|fish>
 logos-scaffold help [COMMAND]...   # same text as `[COMMAND]... --help`
 ```
 
@@ -199,6 +200,6 @@ logos-scaffold help [COMMAND]...   # same text as `[COMMAND]... --help`
 - `tui` opens a terminal dashboard for the project: localnet state and block height, the default wallet, each guest program with the build `deploy` would ship (`docker`, `release` or `debug`) and whether the last `run` deployed exactly that build to the running localnet, plus an Output pane. Each key runs the matching command as a child `lgs` process in the project root and streams its output into the pane: `r` `run`, `w` `run --watch`, `b` `build`, `d` `deploy <selected program>`, `s` `localnet start` (or `stop` when scaffold's sequencer is running), `R` `localnet reset --yes` (after a y/n confirmation; the wallet is kept), `t` `wallet topup`, `c` `doctor`. One job runs at a time; `x` stops it and everything it started, except a localnet, which keeps running after the dashboard exits, as it does after `localnet start`. `l` switches the pane to the tail of `.scaffold/logs/sequencer.log`. It opens on a large Logos λ, shown until the first status read (at least about a second and a half, at most three); any key skips it. On terminals of at least 120×30 a small λ sits in the top-right corner and spins while a job runs. It refuses to start without an interactive terminal; scripts and agents use the commands it wraps.
 - `doctor` prints actionable checks and next steps; `--json` is for CI/machine parsing.
 - `report` creates a `.tar.gz` diagnostics bundle for GitHub issues using strict allowlist collection with redaction and explicit skip reporting.
-- `completions <shell>` prints a shell completion script to stdout. Supported shells: `bash`, `zsh`. The generated script covers both `lgs` and `logos-scaffold`.
+- Tab completion needs no command: an interactive run of `lgs` (stdin and stderr are terminals, `CI` unset) installs the completion script for the shell in `$SHELL` (bash, zsh or fish) where that shell already loads completions from — bash-completion's `~/.local/share/bash-completion/completions/`, `~/.config/fish/completions/`, oh-my-zsh's `completions/`, or the first writable directory in zsh's default `fpath` (Homebrew's `share/zsh/site-functions`) — and prints one line saying so. Scripts carry the scaffold version and are rewritten after an upgrade; a file scaffold did not write is never overwritten, and no rc file is touched. When the shell has no such directory, `lgs` prints a one-time hint instead. `LOGOS_SCAFFOLD_NO_AUTO_COMPLETIONS=1` turns all of this off. `completions install [--shell S] [--dry-run]` does the same on demand and, only where needed, appends one marked block (`# >>> logos-scaffold completions >>>`) to `~/.zshrc` (`fpath=(~/.zfunc $fpath)` + `compinit`, script in `~/.zfunc/_lgs`) or `~/.bashrc` (sources the script when bash-completion is not installed); re-running it changes nothing. `completions <bash|zsh|fish>` prints the script to stdout. Every script completes both `lgs` and `logos-scaffold`.
 - Wallet-facing commands take the project wallet's storage password from `LOGOS_SCAFFOLD_WALLET_PASSWORD` (default: empty, an unencrypted local dev wallet) and pass it to the wallet as `LEE_WALLET_PASSWORD`, so no command ever prompts.
 
