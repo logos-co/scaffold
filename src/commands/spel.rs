@@ -32,7 +32,7 @@ pub(crate) fn spel_passthrough_for_project(
         resolve_repo_path(project, &project.config.spel, "spel")?.join(SPEL_BIN_REL_PATH);
     if !spel_bin.exists() {
         bail!(
-            "vendored spel binary not found at `{}`\nNext step: run `logos-scaffold setup` to build it.",
+            "vendored spel binary not found at `{}`\nNext step: run `lgs setup` to build it.",
             spel_bin.display()
         );
     }

@@ -59,6 +59,8 @@ static RUN_LOCALNET_TIMEOUT_HELP: LazyLock<String> = LazyLock::new(|| {
 #[command(
     name = "logos-scaffold",
     version = VERSION,
+    about = "Build, run and deploy Logos programs against a local execution zone.\n\
+             `lgs` is the short name for `logos-scaffold`: the same command, installed with it.",
     disable_help_subcommand = true,
     after_long_help = EXAMPLES_ROOT
 )]
@@ -107,10 +109,10 @@ enum Commands {
     #[command(
         about = "Forward arguments to the project-vendored `spel` binary",
         long_about = "Forward arguments to the project-vendored `spel` binary.\n\n\
-                      Use the form: `logos-scaffold spel -- <spel-subcommand...>`\n\n\
+                      Use the form: `lgs spel -- <spel-subcommand...>`\n\n\
                       Examples:\n  \
-                      logos-scaffold spel -- program-id path/to/program.bin\n  \
-                      logos-scaffold spel -- generate-idl"
+                      lgs spel -- program-id path/to/program.bin\n  \
+                      lgs spel -- generate-idl"
     )]
     Spel(SpelArgs),
     #[command(about = "Manage pre-seeded basecamp profiles for p2p dogfooding")]
@@ -1270,6 +1272,8 @@ pub(crate) fn run(args: Vec<String>) -> DynResult<()> {
         .unwrap_or("logos-scaffold")
         .to_string();
 
+    crate::commands::onboarding::alias_tip(&bin_name);
+
     if is_spel_help_request(&args, passthrough_start) {
         return print_spel_help(&bin_name);
     }
@@ -1328,9 +1332,9 @@ pub(crate) fn run(args: Vec<String>) -> DynResult<()> {
             // `lgs build --guest docker idl` expecting a deterministic guest
             // would otherwise get a silent local build.
             Some(_) if args.guest.is_some() => bail!(
-                "`--guest` applies to `logos-scaffold build`, which compiles the guest programs. \
+                "`--guest` applies to `lgs build`, which compiles the guest programs. \
                  `build idl` only regenerates the IDL from source. \
-                 Run `logos-scaffold build --guest <MODE>` on its own."
+                 Run `lgs build --guest <MODE>` on its own."
             ),
             Some(BuildSubcommand::Idl(sub)) => cmd_idl(sub.project_path.as_deref()),
             None => cmd_build_shortcut(args.project_path, args.guest.map(GuestBuildMode::from)),
@@ -1749,19 +1753,19 @@ fn spel_passthrough_args(args: &[String], start: usize) -> DynResult<Option<Vec<
     let (sep_idx, quiet_seen) = skip_inline_quiet(args, start + 1);
     if args.len() <= sep_idx {
         return Err(anyhow!(
-            "`spel` requires arguments. Use the passthrough form, e.g. `logos-scaffold spel -- program-id <bin>`."
+            "`spel` requires arguments. Use the passthrough form, e.g. `lgs spel -- program-id <bin>`."
         ));
     }
     if args[sep_idx] != "--" {
         return Err(anyhow!(
-            "`spel {0} ...` is not a scaffold subcommand. Did you mean `logos-scaffold spel -- {0} ...`? \
+            "`spel {0} ...` is not a scaffold subcommand. Did you mean `lgs spel -- {0} ...`? \
              The `--` separator forwards every following argument to the project-vendored `spel` binary.",
             args[sep_idx]
         ));
     }
     if args.len() == sep_idx + 1 {
         return Err(anyhow!(
-            "spel passthrough requires at least one argument after `--`. Example: `logos-scaffold spel -- program-id <bin>`"
+            "spel passthrough requires at least one argument after `--`. Example: `lgs spel -- program-id <bin>`"
         ));
     }
     if quiet_seen {
@@ -1785,7 +1789,7 @@ fn wallet_passthrough_action(args: &[String], start: usize) -> DynResult<Option<
     }
     if args.len() == sep_idx + 1 {
         return Err(anyhow!(
-            "wallet passthrough requires at least one argument after `--`. Example: `logos-scaffold wallet -- account list`. Discover inner flags with: `logos-scaffold wallet -- --help` (from a project directory)."
+            "wallet passthrough requires at least one argument after `--`. Example: `lgs wallet -- account list`. Discover inner flags with: `lgs wallet -- --help` (from a project directory)."
         ));
     }
     if quiet_seen {
@@ -1818,7 +1822,7 @@ fn require_address(
     let merged = merge_optional_address(positional, flagged, context)?;
     merged.ok_or_else(|| {
         anyhow!(
-            "{context} requires an address. Examples: `logos-scaffold wallet default set <address>` or `logos-scaffold wallet default set --address <address>`."
+            "{context} requires an address. Examples: `lgs wallet default set <address>` or `lgs wallet default set --address <address>`."
         )
     })
 }

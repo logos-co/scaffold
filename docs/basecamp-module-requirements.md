@@ -1,12 +1,12 @@
 # Basecamp Module Requirements
 
-`logos-scaffold basecamp` provides `setup`, `modules`, `install`, `launch`, `develop`, `build`, `build-portable`, `run`, `doctor`, `paths`, and `docs`. This document defines the module-project compatibility contract shared by those workflows. If your project satisfies the rules below, commands that consume the captured module set will resolve, build, and install your `.lgx` artefacts into the pre-seeded `alice` and `bob` profiles automatically. `build-portable` additionally targets the `lgx-portable` flake output for hand-loading into a basecamp AppImage.
+`lgs basecamp` provides `setup`, `modules`, `install`, `launch`, `develop`, `build`, `build-portable`, `run`, `doctor`, `paths`, and `docs`. This document defines the module-project compatibility contract shared by those workflows. If your project satisfies the rules below, commands that consume the captured module set will resolve, build, and install your `.lgx` artefacts into the pre-seeded `alice` and `bob` profiles automatically. `build-portable` additionally targets the `lgx-portable` flake output for hand-loading into a basecamp AppImage.
 
 ## Hard requirements
 
-1. **`scaffold.toml` at the project root.** Basecamp commands refuse to run outside a scaffold project. Run `logos-scaffold init` once if you don't have one.
+1. **`scaffold.toml` at the project root.** Basecamp commands refuse to run outside a scaffold project. Run `lgs init` once if you don't have one.
 
-2. **`basecamp setup` must have been run once** in the project. It pins the basecamp repo, builds the `basecamp` + `lgpm` binaries, and seeds the `alice` / `bob` profile directories under `.scaffold/basecamp/profiles/`. `install` and `launch` will emit a targeted hint if you skip this. Scaffold supports basecamp 0.4.2 only. A project made by an earlier scaffold moves onto it, with the rest of the release stack, through `logos-scaffold init` (which rewrites the `[repos.basecamp]` / `[repos.lgpm]` pins and a scaffold-captured `delivery_module` flake); `setup` builds whatever `scaffold.toml` pins. Once a commit pin has been built, re-running `setup` reuses that build instead of re-evaluating the basecamp flake (evaluation alone needs several GB of RAM).
+2. **`basecamp setup` must have been run once** in the project. It pins the basecamp repo, builds the `basecamp` + `lgpm` binaries, and seeds the `alice` / `bob` profile directories under `.scaffold/basecamp/profiles/`. `install` and `launch` will emit a targeted hint if you skip this. Scaffold supports basecamp 0.4.2 only. A project made by an earlier scaffold moves onto it, with the rest of the release stack, through `lgs init` (which rewrites the `[repos.basecamp]` / `[repos.lgpm]` pins and a scaffold-captured `delivery_module` flake); `setup` builds whatever `scaffold.toml` pins. Once a commit pin has been built, re-running `setup` reuses that build instead of re-evaluating the basecamp flake (evaluation alone needs several GB of RAM).
 
 3. **At least one `flake.nix`** that exposes a `.lgx` package:
    - Either at the project root, or
@@ -129,11 +129,11 @@ If auto-discovery doesn't capture what you want, name the sources explicitly on 
 
 ```bash
 # Pre-built .lgx file
-logos-scaffold basecamp modules --path ./dist/my-module.lgx
+lgs basecamp modules --path ./dist/my-module.lgx
 
 # Arbitrary flake refs (remote refs, non-standard attrs)
-logos-scaffold basecamp modules --flake github:me/my-module#lgx
-logos-scaffold basecamp modules --flake .#some-alt-attr
+lgs basecamp modules --flake github:me/my-module#lgx
+lgs basecamp modules --flake .#some-alt-attr
 ```
 
 Explicit sources skip root / sub-flake probing entirely. The entries land in `[modules]` exactly as specified, `role = "project"`; re-run `basecamp modules` with different args to replace or extend. `basecamp install` then replays whatever the table captures.
@@ -165,7 +165,7 @@ Concrete reasons to do this:
 `basecamp install` / `launch` load modules into the scaffold-managed alice/bob profiles. To instead test against a released basecamp **AppImage**, use `build-portable`:
 
 ```bash
-logos-scaffold basecamp build-portable
+lgs basecamp build-portable
 # → builds .#lgx-portable for every `role = "project"` entry in [modules]
 # → topologically orders by metadata.json dependencies (leaves first,
 #   so basecamp can resolve each module's deps before loading it)
@@ -256,7 +256,7 @@ If you override `runtime_dir` on macOS, keep it short (a `/tmp/…` root is safe
 ## Quick checklist
 
 - [ ] `scaffold.toml` exists at the project root.
-- [ ] `logos-scaffold basecamp setup` has been run.
+- [ ] `lgs basecamp setup` has been run.
 - [ ] Each sub-flake exposes `packages.<system>.lgx`.
 - [ ] The `.lgx` is built by `logos-module-builder` 0.4.0 (or 0.3.3, which shares its SDK set; or `nix-bundle-lgx` against the same SDK set), so it carries the content hashes `lgpm` validates on install and links a protocol basecamp 0.4.2 speaks.
 - [ ] Nothing edits files inside a profile's installed `modules/` / `plugins/`: basecamp refuses a package whose files changed after install.

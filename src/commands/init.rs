@@ -229,8 +229,8 @@ fn print_stale_code_hint(target: &Path, doc: &toml_edit::DocumentMut) {
     println!(
         "  ! the project's code still depends on another LEZ ({}). It will build but be \
          refused by the {} localnet: port it to {} (LEZ's examples/program_deployment is the \
-         reference) or start a fresh project with `logos-scaffold new`, then run \
-         `logos-scaffold localnet reset --reset-wallet --yes` to drop the old chain and wallet.",
+         reference) or start a fresh project with `lgs new`, then run \
+         `lgs localnet reset --reset-wallet --yes` to drop the old chain and wallet.",
         crate::lez::describe_stale_lez_dependencies(&stale),
         pin_tag.unwrap_or("pinned"),
         pin_tag.unwrap_or("the pinned LEZ"),

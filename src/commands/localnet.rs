@@ -306,7 +306,7 @@ fn start_localnet(ctx: &LocalnetContext, timeout_sec: u64) -> DynResult<(u32, bo
         message.push_str(
             "\nThis may be a sequencer started from another project and may not work with the current project.",
         );
-        message.push_str("\nStop that process and retry `logos-scaffold localnet start`.");
+        message.push_str("\nStop that process and retry `lgs localnet start`.");
         if let Some(pid) = existing_listener_pid {
             message.push_str(&format!("\nTry: kill {pid}"));
         }
@@ -406,7 +406,7 @@ fn wait_for_readiness(
                 announced = true;
                 println!(
                     "sequencer is replaying its chain before serving RPC (this grows with the \
-                     chain's age; `logos-scaffold localnet reset` starts a fresh one)…"
+                     chain's age; `lgs localnet reset` starts a fresh one)…"
                 );
             }
         }
@@ -666,21 +666,21 @@ fn build_status_report(
     let remediation = match ownership {
         LocalnetOwnership::Managed if ready => vec![],
         LocalnetOwnership::Managed => {
-            vec!["Wait a moment and re-run `logos-scaffold localnet status`".to_string()]
+            vec!["Wait a moment and re-run `lgs localnet status`".to_string()]
         }
         LocalnetOwnership::ManagedNotReady => vec![
-            "Run `logos-scaffold localnet logs --tail 200` to inspect startup issues".to_string(),
-            "Run `logos-scaffold localnet stop` then `logos-scaffold localnet start`".to_string(),
+            "Run `lgs localnet logs --tail 200` to inspect startup issues".to_string(),
+            "Run `lgs localnet stop` then `lgs localnet start`".to_string(),
         ],
         LocalnetOwnership::StaleState => vec![
-            "Run `logos-scaffold localnet stop` to clean stale state".to_string(),
-            "Run `logos-scaffold localnet start` to restart localnet".to_string(),
+            "Run `lgs localnet stop` to clean stale state".to_string(),
+            "Run `lgs localnet start` to restart localnet".to_string(),
         ],
         LocalnetOwnership::Foreign => vec![
             format!("Stop the external listener on {localnet_addr} or choose a clean environment"),
-            "Then run `logos-scaffold localnet start`".to_string(),
+            "Then run `lgs localnet start`".to_string(),
         ],
-        LocalnetOwnership::Stopped => vec!["Run `logos-scaffold localnet start`".to_string()],
+        LocalnetOwnership::Stopped => vec!["Run `lgs localnet start`".to_string()],
     };
 
     LocalnetStatusReport {
@@ -866,9 +866,9 @@ pub(crate) fn cmd_localnet_reset(project: &Project, opts: ResetOptions) -> DynRe
             "localnet reset is destructive: it wipes the sequencer chain DB{wallet_hint}.\n\
              Pass --yes to confirm, or --dry-run to preview the plan first.\n\
              Examples:\n  \
-             logos-scaffold localnet reset --dry-run\n  \
-             logos-scaffold localnet reset --yes\n  \
-             logos-scaffold localnet reset --reset-wallet --yes"
+             lgs localnet reset --dry-run\n  \
+             lgs localnet reset --yes\n  \
+             lgs localnet reset --reset-wallet --yes"
         );
     }
 

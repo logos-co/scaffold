@@ -89,14 +89,14 @@ pub(crate) fn deploy_for_project(
     if !spel_bin.is_file() {
         bail!(
             "vendored spel binary not found at {}; deploys go through `spel deploy`. Run \
-             `logos-scaffold setup` first.",
+             `lgs setup` first.",
             spel_bin.display()
         );
     }
     let Some(payer) = read_default_wallet_address(&project.root)? else {
         bail!(
             "deploy needs a funded fee payer, and no default wallet is set. Run \
-             `logos-scaffold setup` (it creates one) and `logos-scaffold wallet topup`."
+             `lgs setup` (it creates one) and `lgs wallet topup`."
         );
     };
     let sequencer_addr = wallet
@@ -172,7 +172,7 @@ pub(crate) fn deploy_for_project(
                     .join(", ");
                 println!("FAIL {program} deployment failed");
                 println!("  Error: missing binary `{program}.bin` (searched: {searched})");
-                println!("  Hint: run `logos-scaffold build` first.");
+                println!("  Hint: run `lgs build` first.");
             }
             results.push(DeployResult::failed(
                 program,
@@ -232,10 +232,10 @@ pub(crate) fn deploy_for_project(
                 } else if combined.contains("nsufficient") || combined.contains("balance") {
                     println!(
                         "  Hint: the fee payer {payer} may be out of funds; run \
-                         `logos-scaffold wallet topup`."
+                         `lgs wallet topup`."
                     );
                 } else {
-                    println!("  Hint: inspect `logos-scaffold localnet logs` and retry.");
+                    println!("  Hint: inspect `lgs localnet logs` and retry.");
                 }
             }
             let detail = if connectivity_failure {

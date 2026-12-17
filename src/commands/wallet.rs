@@ -183,7 +183,7 @@ fn cmd_wallet_list(project: &crate::model::Project, long: bool, json: bool) -> D
 
 pub(crate) fn cmd_wallet_proxy(project: &crate::model::Project, args: &[String]) -> DynResult<()> {
     if args.is_empty() {
-        bail!("wallet passthrough requires at least one argument after `--`. Example: `logos-scaffold wallet -- account list`");
+        bail!("wallet passthrough requires at least one argument after `--`. Example: `lgs wallet -- account list`");
     }
 
     let wallet = load_wallet_runtime(project)?;
@@ -261,8 +261,8 @@ pub(crate) fn cmd_wallet_topup_inner(
     if resolved_to == funder {
         bail!(
             "wallet topup destination {resolved_to} is the dev funder itself; pick another \
-             account (`logos-scaffold wallet list`) or set one with \
-             `logos-scaffold wallet default set <address>`."
+             account (`lgs wallet list`) or set one with \
+             `lgs wallet default set <address>`."
         );
     }
 
@@ -377,7 +377,7 @@ pub(crate) fn cmd_wallet_topup_inner(
             );
         }
         bail!(
-            "wallet topup failed: {summary}\nHint: run `logos-scaffold wallet list` to inspect addresses, then retry with `--address` or set a default wallet."
+            "wallet topup failed: {summary}\nHint: run `lgs wallet list` to inspect addresses, then retry with `--address` or set a default wallet."
         );
     }
 
@@ -423,7 +423,7 @@ fn confirmation_timeout_message(
          Address: {resolved_to}\n  \
          Method: dev funder transfer\n  \
          Network: local sequencer ({sequencer_addr}){tx_line}\n  \
-         Hint: verify balance with `logos-scaffold wallet -- account list`, or retry with `logos-scaffold wallet topup`."
+         Hint: verify balance with `lgs wallet -- account list`, or retry with `lgs wallet topup`."
     )
 }
 
