@@ -76,6 +76,10 @@ pub(crate) fn cmd_init_at(
                 if let Some(hint) = &report.hand_edit_hint {
                     println!("  ! {hint}");
                 }
+                // The preview must warn too: it is what people read before
+                // deciding to migrate, and the config change alone does not
+                // finish the job when the code is still on another LEZ.
+                print_stale_code_hint(target, &doc);
                 println!(
                     "Re-run without --dry-run to apply, or `{bin_name} init --no-backup` to skip the .bak."
                 );

@@ -4671,6 +4671,45 @@ fn init_migrates_a_0_2_0_scaffold_toml_onto_the_current_stack() {
     assert!(temp.path().join("scaffold.toml.bak").exists());
 }
 
+/// The migration preview and the migration itself both warn when the
+/// project's own code still builds against the previous LEZ: `init` moves the
+/// config, not the code, and the preview is what people read before applying.
+#[test]
+fn init_and_its_dry_run_warn_about_code_still_on_the_old_lez() {
+    let temp = tempdir().expect("tempdir");
+    fs::write(
+        temp.path().join("scaffold.toml"),
+        "[scaffold]\nversion = \"0.2.0\"\n\n\
+         [repos.lez]\nsource = \"https://github.com/logos-blockchain/logos-execution-zone.git\"\n\
+         pin = \"47eba256479f6f785acbd138834340703cd03401\"\n\n\
+         [repos.spel]\nsource = \"https://github.com/logos-co/spel.git\"\n\
+         pin = \"4107dcb14ec0eb64e9e80a9691a3df0b9acd3c2b\"\n",
+    )
+    .expect("seed scaffold.toml");
+    fs::write(
+        temp.path().join("Cargo.toml"),
+        "[workspace.dependencies]\nlee = { git = \"https://github.com/logos-blockchain/logos-execution-zone.git\", \
+         rev = \"47eba256479f6f785acbd138834340703cd03401\" }\n",
+    )
+    .expect("seed Cargo.toml");
+
+    for args in [&["init", "--dry-run"][..], &["init"][..]] {
+        Command::new(assert_cmd::cargo::cargo_bin!("lgs"))
+            .current_dir(temp.path())
+            .args(args)
+            .assert()
+            .success()
+            .stdout(
+                predicate::str::contains("the project's code still depends on another LEZ")
+                    .and(predicate::str::contains("lee (rev = 47eba256")),
+            );
+        if args.len() == 2 {
+            let toml = fs::read_to_string(temp.path().join("scaffold.toml")).expect("read");
+            assert!(toml.contains("0.2.0"), "dry run must not migrate:\n{toml}");
+        }
+    }
+}
+
 #[test]
 fn init_appends_gitignore_once() {
     let temp = tempdir().expect("tempdir");

@@ -213,13 +213,17 @@ A copy of a CREATE-001 project (no build needed).
    `[repos.lez].pin`, a `[circuits]` table, and an older `rev` on the LEZ deps in
    `Cargo.toml`.)
 2. `"$SCAFFOLD_BIN" doctor --json; echo "exit=$?"`
-3. `"$SCAFFOLD_BIN" init --dry-run && "$SCAFFOLD_BIN" init && diff scaffold.toml.bak scaffold.toml`
+3. `"$SCAFFOLD_BIN" init --dry-run; ls scaffold.toml.bak`, then
+   `"$SCAFFOLD_BIN" init && diff scaffold.toml.bak scaffold.toml`
 4. `shasum scaffold.toml > /tmp/mig.sha && "$SCAFFOLD_BIN" init && shasum -c /tmp/mig.sha`
 5. Set `[scaffold].version = "0.1.0"`, then `"$SCAFFOLD_BIN" init; echo "exit=$?"`. Restore.
 
 ### Success criteria
 - Step 2 exits non-zero with the `schema "0.2.0" … Run \`logos-scaffold init\`` line, and no
-  JSON is mixed in. The dry run writes nothing.
+  JSON is mixed in.
+- Step 3's dry run writes nothing (`ls` finds no `.bak`), lists every change, and already
+  prints the `!` line naming the old LEZ revision in `Cargo.toml`: the preview is what people
+  read before applying, so it must say the code is not migrated.
 - After step 3 the version is `0.3.0`, `[repos.lez].pin` and `[repos.spel].pin` are v0.4.1's
   and v0.8.1's commits, `[circuits]` is gone, the comment survives and `.bak` exists. `init`
   printed a line per change, and a `!` line naming the old LEZ revision in `Cargo.toml`.
