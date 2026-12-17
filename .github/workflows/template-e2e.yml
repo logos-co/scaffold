@@ -7,7 +7,7 @@ name: Template E2E
 # `doctor` reports zero FAIL — so a `DEFAULT_LEZ` / `DEFAULT_SPEL` bump (or a
 # template change) that produces an unbuildable user project breaks CI.
 #
-# Heavy (full LEZ build + circuits download + risc0 guest build), so it is
+# Heavy (full LEZ build + risc0 guest build), so it is
 # path-gated to the inputs that can actually break the rendered output, plus
 # manual `workflow_dispatch`.
 
@@ -32,7 +32,7 @@ on:
       - "src/doctor_checks.rs"
       - "src/process.rs"
       - "src/repo.rs"
-      - "src/circuits.rs"
+      - "src/lez.rs"
       - "Cargo.lock"
   # Same gate on master: a post-merge result, and the run that warms master's
   # caches. A PR can only read its own caches and master's, so without this a

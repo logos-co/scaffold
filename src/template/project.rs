@@ -190,14 +190,9 @@ mod tests {
             ".gitignore",
             ".env.local",
             ".scaffold/commands.md",
-            "src/lib.rs",
-            "src/bin/run_hello_world.rs",
-            "src/bin/run_hello_world_private.rs",
-            "src/bin/run_hello_world_with_authorization.rs",
-            "src/bin/run_hello_world_through_tail_call.rs",
-            "src/bin/run_hello_world_through_tail_call_private.rs",
-            "src/bin/run_hello_world_with_authorization_through_tail_call_with_pda.rs",
-            "src/bin/run_hello_world_with_move_function.rs",
+            "rust-toolchain.toml",
+            // Keeps `lgs build` and a plain `cargo run` on one build cache.
+            ".cargo/config.toml",
         ];
 
         for path in expected {
@@ -321,13 +316,6 @@ mod tests {
         assert_eq!(
             commands_text,
             include_str!("../../templates/default/.scaffold/commands.md")
-        );
-
-        let runner_text = fs::read_to_string(target.join("src/bin/run_hello_world.rs"))
-            .expect("failed to read generated run_hello_world.rs");
-        assert_eq!(
-            runner_text,
-            include_str!("../../templates/default/src/bin/run_hello_world.rs")
         );
 
         fs::remove_dir_all(&target).expect("failed to cleanup temporary test directory");

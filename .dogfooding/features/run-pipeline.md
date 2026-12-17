@@ -50,8 +50,9 @@ retired: [RUN-004, RUN-006, RUN-009]
 
 # Run pipeline
 
-`lgs run` is the one-command inner loop: build (which chains setup) → IDL → ensure localnet
-→ wallet topup → deploy → optional `[run].post_deploy` hooks. Every phase prints a numbered
+`lgs run` is the one-command inner loop: build (which chains setup, and for a spel project
+also regenerates the IDL) → ensure localnet → wallet topup → deploy (through `spel deploy`) →
+optional `[run].post_deploy` hooks. Every phase prints a numbered
 header (`[n/N]`). Steps never renumber: a skipped step keeps its slot and says why. Related:
 [Deploy](deploy.md), [Localnet](localnet.md), [Wallet](wallet.md),
 [spel template](spel-template.md).
@@ -59,12 +60,12 @@ header (`[n/N]`). Steps never renumber: a skipped step keeps its slot and says w
 ## RUN-001 — Bare run takes a fresh project to deployed programs
 
 ### Expected
-In a freshly created project with no `[run]` section, `lgs run` prints `[1/5] Building...`,
-`[2/5] Building IDL...`, `[3/5] Ensuring localnet...` (then `localnet ready (sequencer
-pid=…)`), `[4/5] Topping up wallet...` and `[5/5] Deploying programs...` with `program_id:`
-lines. It ends with a `Deployed programs:` summary and a `Sequencer:` line. It seeds the
-default wallet once localnet is up if `setup` deferred it. It also works from a subdirectory
-and anchors at the project root.
+In a freshly created project with no `[run]` section, `lgs run` prints `[1/4] Building...`,
+`[2/4] Ensuring localnet...` (then `localnet ready (sequencer pid=…)`), `[3/4] Topping up
+wallet...` (a `wallet topup complete` block with a `Tx:` line) and `[4/4] Deploying
+programs...` with a `program_id:` line per program. It ends with a `Deployed programs:`
+summary (each program's `program_id` and binary) and a `Sequencer:` line. It also works from
+a subdirectory and anchors at the project root.
 
 ### Preconditions
 A fresh CREATE-001 project (not the one other features already built), nothing on port 3040,
@@ -75,9 +76,9 @@ Docker plus `cargo-risczero` (or `[build].guest = "local"`), and r0vm provisione
 2. `( cd src && "$SCAFFOLD_BIN" run --no-post-deploy )`
 
 ### Success criteria
-- Step 1 exits 0, prints all five headers in order, and ends with the deployed-programs
-  summary.
-- Step 2 prints the same five headers from the project root (no "not a project" error); its
+- Step 1 exits 0, prints all four headers in order, and ends with the deployed-programs
+  summary; `.scaffold/state/deployments.json` maps each program to the `program_id` printed.
+- Step 2 prints the same four headers from the project root (no "not a project" error); its
   deploy is dedup-skipped, because step 1 just deployed the same build.
 
 ## RUN-002 — Re-run reuses localnet, skips an unchanged deploy and names the wallet's sequencer
@@ -85,8 +86,9 @@ Docker plus `cargo-risczero` (or `[build].guest = "local"`), and r0vm provisione
 ### Expected
 A second `run` prints `localnet already running (sequencer pid=…)` and does not restart the
 sequencer. When guest binaries, IDL, config and the sequencer instance are all unchanged,
-step 5 prints `[5/N] Deploy skipped (guest binaries + IDL + config + sequencer unchanged;
-pass --reset ...)`. The summary's `Sequencer:` line names the address the wallet targets (the
+step 4 prints `[4/N] Deploy skipped (guest binaries + IDL + config + sequencer unchanged;
+pass --reset ...)`, and the summary still names the program ids recorded by the last real
+deploy. The summary's `Sequencer:` line names the address the wallet targets (the
 one deploy used) in either wallet config shape, and falls back to
 `127.0.0.1:<[localnet].port>` only when the wallet config names none.
 
@@ -97,7 +99,7 @@ RUN-001 with localnet still running.
 1. `"$SCAFFOLD_BIN" localnet status --json | jq .tracked_pid`
 2. `"$SCAFFOLD_BIN" run --no-post-deploy 2>&1 | tee /tmp/run2.log | grep -E 'already running|Deploy skipped|^Sequencer:'`
 3. Repeat step 1, then
-   `jq -r '.sequencers[0].sequencer_addr // .sequencer_addr' .scaffold/wallet/wallet_config.json`
+   `jq -r .sequencer.sequencer_addr .scaffold/wallet/wallet_config.json`
 
 ### Success criteria
 - The PID is the same before and after, and both the `already running` and the `Deploy
@@ -111,14 +113,15 @@ To force a real re-deploy, pass `--reset` or delete `.scaffold/state/run_deploy.
 ## RUN-003 — Post-deploy hooks get the documented environment and can be overridden
 
 ### Expected
-With `[run].post_deploy` set, `run` prints `[6/6] Running N post-deploy hook(s)` and frames
+With `[run].post_deploy` set, `run` prints `[5/5] Running N post-deploy hook(s)` and frames
 each hook with `===> post_deploy[i/n]:` and `<=== post_deploy[i/n] OK`. Hooks run via
 `sh -c` with cwd at the project root. They see `SEQUENCER_URL`
 (`http://127.0.0.1:<[localnet].port>`, even if the wallet config names another address),
-`NSSA_WALLET_HOME_DIR` and `LEE_WALLET_HOME_DIR` (same path), `SCAFFOLD_PROJECT_ROOT`,
-`SCAFFOLD_IDL_DIR`, and `SCAFFOLD_TOPUP_SKIPPED`/`SCAFFOLD_DEPLOY_SKIPPED` (`1`/`0`, always
-set). `SCAFFOLD_PROGRAM_ID` and `SCAFFOLD_GUEST_BIN` are set only for a single-program
-project (RUN-010). A non-zero hook aborts with `post-deploy hook exited with status N`.
+`LEE_WALLET_HOME_DIR` and `LEE_WALLET_PASSWORD` (the project wallet), `SCAFFOLD_PROJECT_ROOT`,
+`SCAFFOLD_TOPUP_SKIPPED`/`SCAFFOLD_DEPLOY_SKIPPED` (`1`/`0`, always set), and
+`SCAFFOLD_PROGRAMS` with per-program `SCAFFOLD_PROGRAM_ID_<name>`/`SCAFFOLD_GUEST_BIN_<name>`.
+The unsuffixed `SCAFFOLD_PROGRAM_ID` and `SCAFFOLD_GUEST_BIN` are set only for a
+single-program project (RUN-010). A non-zero hook aborts with `post-deploy hook exited with status N`.
 `--post-deploy <cmd>` (repeatable) replaces the configured hooks for one run,
 `--no-post-deploy` skips them and prints the deployed-programs summary instead, and passing
 both fails at argument parsing.
@@ -132,8 +135,8 @@ RUN-001.
    [run]
    post_deploy = [
      "pwd",
-     "echo seq=$SEQUENCER_URL idl=$SCAFFOLD_IDL_DIR root=$SCAFFOLD_PROJECT_ROOT",
-     "echo nssa=$NSSA_WALLET_HOME_DIR lee=$LEE_WALLET_HOME_DIR",
+     "echo seq=$SEQUENCER_URL root=$SCAFFOLD_PROJECT_ROOT",
+     "echo lee=$LEE_WALLET_HOME_DIR hw=$SCAFFOLD_PROGRAM_ID_hello_world",
      "echo topup=$SCAFFOLD_TOPUP_SKIPPED deploy=$SCAFFOLD_DEPLOY_SKIPPED",
      "echo pid=${SCAFFOLD_PROGRAM_ID:-unset} bin=${SCAFFOLD_GUEST_BIN:-unset}",
    ]
@@ -144,7 +147,8 @@ RUN-001.
 
 ### Success criteria
 - Step 2 runs five framed hooks. `pwd` prints the project root, and every variable but the
-  last pair is non-empty. `nssa` equals `lee`. `topup`/`deploy` are `0` or `1` and match the
+  last pair is non-empty. `lee` is `<root>/.scaffold/wallet`, and `hw` equals
+  `jq -r .hello_world .scaffold/state/deployments.json`. `topup`/`deploy` are `0` or `1` and match the
   headers of the same run (`deploy=1` when the deploy was dedup-skipped). `seq` is
   `http://127.0.0.1:<[localnet].port>`. The default template has several programs, so `pid`
   and `bin` print `unset`.
@@ -156,9 +160,9 @@ RUN-001.
 ## RUN-005 — Run profiles skip deploy or topup
 
 ### Expected
-`[run.profiles.<p>] deploy = false` makes `run --profile <p>` print ``[5/6] Deploy skipped
+`[run.profiles.<p>] deploy = false` makes `run --profile <p>` print ``[4/5] Deploy skipped
 (`deploy = false` in the run profile; ...)``, skip deploy work entirely, and still run hooks
-with `SCAFFOLD_DEPLOY_SKIPPED=1`. `topup = false` prints ``[4/6] Topup skipped (`topup =
+with `SCAFFOLD_DEPLOY_SKIPPED=1`. `topup = false` prints ``[3/5] Topup skipped (`topup =
 false` in the run profile; ...)``, makes no wallet call, and still deploys and runs hooks
 with `SCAFFOLD_TOPUP_SKIPPED=1`. A profile shadows the inline `[run]` values entirely.
 `[run].default_profile = "<p>"` selects a profile when no `--profile` is passed. An unknown
@@ -179,16 +183,16 @@ RUN-001. Back up `scaffold.toml`.
    topup = false
    post_deploy = ["echo topup=$SCAFFOLD_TOPUP_SKIPPED deploy=$SCAFFOLD_DEPLOY_SKIPPED"]
    ```
-2. `"$SCAFFOLD_BIN" run --profile self-deploy 2>&1 | grep -E '^\[[45]/|^topup='`
+2. `"$SCAFFOLD_BIN" run --profile self-deploy 2>&1 | grep -E '^\[[34]/|^topup='`
 3. Add `default_profile = "self-fund"` under `[run]` (create the table if it is missing), then
-   `"$SCAFFOLD_BIN" run 2>&1 | grep -E '^\[[45]/|^topup='`
+   `"$SCAFFOLD_BIN" run 2>&1 | grep -E '^\[[34]/|^topup='`
 4. `"$SCAFFOLD_BIN" run --profile nope; echo "exit=$?"`, then set `default_profile = "nope"`
    and `"$SCAFFOLD_BIN" run; echo "exit=$?"`. Restore `scaffold.toml`.
 
 ### Success criteria
-- Step 2: `[4/6] Topping up wallet...`, the `[5/6] Deploy skipped` header naming `deploy =
+- Step 2: `[3/5] Topping up wallet...`, the `[4/5] Deploy skipped` header naming `deploy =
   false`, and `topup=0 deploy=1`.
-- Step 3 (no `--profile`): the `[4/6] Topup skipped` header naming `topup = false`, a step 5
+- Step 3 (no `--profile`): the `[3/5] Topup skipped` header naming `topup = false`, a step 4
   that deploys or dedup-skips, and `topup=1`.
 - Step 4: the first fails with `scaffold.toml has no [run.profiles.nope] section. Known
   profiles: [self-deploy, self-fund]`, the second with `invalid scaffold.toml:
@@ -197,8 +201,8 @@ RUN-001. Back up `scaffold.toml`.
 ## RUN-007 — Reset before the run
 
 ### Expected
-`run --reset` wipes sequencer state and the wallet, re-seeds, and then runs the full pipeline
-with a real deploy. `--no-reset` overrides a reset set in config. `--reset` and `--no-reset`
+`run --reset` wipes the sequencer home and the wallet, recreates the project wallet (dev
+funder plus a new default account), and then runs the full pipeline with a real deploy. `--no-reset` overrides a reset set in config. `--reset` and `--no-reset`
 conflict.
 
 ### Preconditions
@@ -210,8 +214,9 @@ RUN-001, in a scratch project.
 
 ### Success criteria
 - Step 1 is rejected at argument parsing.
-- Step 2 exits 0, prints `[3/5] Resetting localnet (wipes sequencer + wallet)...`, and has a
-  real `[5/5] Deploying programs...`, not `Deploy skipped`.
+- Step 2 exits 0, prints `[2/4] Resetting localnet (wipes sequencer + wallet)...` with a new
+  `default wallet: Public/<id>`, tops that account up, and has a real `[4/4] Deploying
+  programs...`, not `Deploy skipped`.
 
 ## RUN-008 — Watch mode re-runs on matching changes
 
@@ -219,7 +224,7 @@ RUN-001, in a scratch project.
 `run --watch` runs the pipeline, then re-runs it on file changes, reusing localnet and
 skipping reset on re-runs. A change triggers a re-run only if it matches a `[run.watch]
 include` glob (or `include` is unset) and no `exclude` glob. `.scaffold`, `target`, `.git` and
-the IDL dir are always ignored. `--watch-debounce-ms` requires `--watch` and overrides
+the files spel generates (the IDL) are always ignored. `--watch-debounce-ms` requires `--watch` and overrides
 `[run.watch].debounce_ms` (default 500 ms).
 
 ### Preconditions
@@ -242,21 +247,20 @@ RUN-001.
 ## RUN-010 — Hooks get the program id and guest path on a single-program project
 
 ### Expected
-When the project has exactly one guest program, hooks also see `SCAFFOLD_PROGRAM_ID` (the
-deployed program's risc0 image ID) and `SCAFFOLD_GUEST_BIN` (the absolute path to its guest
-binary). A missing `spel` binary shows as `program_id: unavailable` in the deploy summary.
+When the project has exactly one guest program, hooks also see `SCAFFOLD_PROGRAM_NAME`,
+`SCAFFOLD_PROGRAM_ID` (the deployed program's address, as recorded in
+`.scaffold/state/deployments.json`) and `SCAFFOLD_GUEST_BIN` (the absolute path to its guest
+binary).
 
 ### Preconditions
 RUN-001, in a copy of the project reduced to one program: delete every file but
-`hello_world.rs` from `methods/guest/src/bin/`, and every client but `run_hello_world.rs` and
-`run_hello_world_private.rs` from `src/bin/` (the other `run_*.rs` import the removed
-programs' `*_ELF` constants and `cargo build --workspace` would fail with `unresolved
-import`).
+`hello_world.rs` from `methods/guest/src/bin/` (the runners take binary paths, so they still
+build).
 
 ### Steps
 1. `"$SCAFFOLD_BIN" run --post-deploy 'echo pid=${SCAFFOLD_PROGRAM_ID:-unset} bin=${SCAFFOLD_GUEST_BIN:-unset}'`
-2. `"$SCAFFOLD_BIN" deploy hello_world --json | jq -r '.deploys[0].program_id'`
+2. `jq -r .hello_world .scaffold/state/deployments.json`
 
 ### Success criteria
-- `pid` is a 64-hex image ID equal to step 2's `program_id`.
+- `pid` is a base58 address equal to step 2's output.
 - `bin` is an absolute path to an existing `hello_world.bin`.

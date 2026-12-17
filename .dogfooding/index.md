@@ -1,29 +1,30 @@
 ---
 dogfooding: 1
 repo: github.com/logos-co/scaffold
-commit: 23cdd95222ddd0ca820b9e6d28ad385890f0a712
-updated: 2026-11-15
+commit: 8dea746241749c1f5edccb26add304e99800ab2b
+updated: 2026-12-16
 ---
 
 # logos-scaffold — dogfooding context
 
 `logos-scaffold` (alias `lgs`) is a Rust CLI and library for Logos program developers. It
-creates projects from the bare-LEZ or spel template, builds a pinned, project-local LEZ
-toolchain, runs a local sequencer, deploys reproducibly built risc0 guests and runs the whole
-inner loop with `lgs run`. It also runs disposable test-node sequencers for integration tests
+supports one release stack (LEZ v0.4.1, spel v0.8.1, basecamp 0.4.2). It creates projects
+from the bare-LEZ or spel template, builds a pinned LEZ toolchain, runs a project-local
+standalone sequencer, deploys reproducibly built risc0 guests through `spel deploy` and runs
+the whole inner loop with `lgs run`. It also runs disposable test-node sequencers for integration tests
 and builds and launches `.lgx` modules in isolated basecamp profiles. Details:
 [product.md](product.md), which also holds the environment setup and the rules for a run.
 
 | Feature | Surface | P0 | P1 | P2 |
 |---|---|---|---|---|
 | [Project creation](features/project-creation.md) | cli | 1 | 2 | 3 |
-| [Setup and build](features/setup-and-build.md) | cli | 2 | 3 | 1 |
+| [Setup and build](features/setup-and-build.md) | cli | 2 | 3 | 0 |
 | [Localnet](features/localnet.md) | cli | 1 | 2 | 2 |
 | [Deploy](features/deploy.md) | cli | 1 | 1 | 3 |
 | [Run pipeline](features/run-pipeline.md) | cli | 1 | 2 | 4 |
 | [Wallet](features/wallet.md) | cli | 0 | 2 | 3 |
 | [Terminal dashboard](features/tui.md) | cli | 0 | 4 | 1 |
-| [Example runners](features/example-runners.md) | cli | 0 | 2 | 2 |
+| [Example runners](features/example-runners.md) | cli | 0 | 2 | 1 |
 | [spel template](features/spel-template.md) | cli | 0 | 4 | 0 |
 | [Diagnostics](features/diagnostics.md) | cli | 0 | 2 | 2 |
 | [CLI basics](features/cli-basics.md) | cli | 0 | 2 | 2 |
@@ -73,10 +74,10 @@ doubt, rerun more, and always against a real sequencer (see [product.md](product
 |---|---|
 | Onboarding, `new`/`create`, `setup`, `localnet` or `build` flows | CREATE-001, BUILD-001, [Localnet](features/localnet.md), DEPLOY-001, WALLET-001, DIAG-001, DIAG-006, [Example runners](features/example-runners.md) |
 | `create`/`new` flags or template selection | CREATE-003 to CREATE-005 |
-| `init`, schema migration | CREATE-007, CREATE-008, SKILLS-002 |
+| `init`, schema migration (`src/migrate.rs`) | CREATE-007, CREATE-008, SKILLS-002 |
 | Deploy behavior or deploy output | [Deploy](features/deploy.md), [Example runners](features/example-runners.md) |
 | Wallet flows or wallet defaults | [Wallet](features/wallet.md) |
-| The wallet-home env contract (`WALLET_HOME_ENV_VARS`, `set_wallet_home_env`), default-wallet seeding (`ensure_default_wallet_seeded`), or the LEZ pin | BUILD-001, [Wallet](features/wallet.md), [Example runners](features/example-runners.md), [Run pipeline](features/run-pipeline.md) |
+| The wallet env contract (`WALLET_HOME_ENV`, `WALLET_PASSWORD_ENV`, `set_wallet_home_env`), the project wallet (`ensure_project_wallet`, the dev funder), or the LEZ pin | BUILD-001, [Wallet](features/wallet.md), [Example runners](features/example-runners.md), [Run pipeline](features/run-pipeline.md) |
 | `doctor`, `report` contents or redaction | [Diagnostics](features/diagnostics.md) |
 | `tui` (`src/tui/`), or anything it reads or runs: localnet status, deploy discovery, the `run` deploy cache, the args of the commands its keys run | [Terminal dashboard](features/tui.md) |
 | Example runners or template `src/bin/*` | [Example runners](features/example-runners.md), RUN-010 |
@@ -98,8 +99,8 @@ doubt, rerun more, and always against a real sequencer (see [product.md](product
 | The `test-node` RPC client (outcomes, block and clock parsing, account and proof reads, JSON shapes) | TRPC-001 to TRPC-003 |
 | `test-node` state seeding | TRPC-005, TRPC-006, TRPC-007 |
 | The transaction-bearing block path (`sendTransaction`/`getBlock`, the committed-block scan, user-vs-clock classification, the r0vm/sequencer spawn env) | TRPC-007 |
-| `[circuits]` parsing, install-dir resolution, materialization, the `doctor` circuits checks | CREATE-001, BUILD-001, LOCALNET-001, DIAG-001, [Example runners](features/example-runners.md), [Test-node lifecycle](features/test-node-lifecycle.md), TRPC-007, API-001 |
-| r0vm or circuits provisioning, the LEZ or circuits pins, the sequencer or wallet build (`SEQUENCER_BUILD_ARGS`, `setup`) | Re-verify "Toolchain" in [product.md](product.md), then [Test-node lifecycle](features/test-node-lifecycle.md) and TRPC-007 |
+| The LEZ facts in `src/lez.rs` (build args, the localnet network config, the sequencer home and start args, the wallet config, the dev funder) | BUILD-001, [Localnet](features/localnet.md), WALLET-001, [Test-node lifecycle](features/test-node-lifecycle.md), TRPC-005, TRPC-007 |
+| The release stack (`DEFAULT_LEZ`, `DEFAULT_SPEL`, the basecamp pin set) or r0vm provisioning | Re-verify "Toolchain" in [product.md](product.md), then every feature: a stack bump is a full run |
 
 ## Retired IDs
 
@@ -120,6 +121,7 @@ are steps of that scenario now.
 | DEPLOY-008 | DEPLOY-005 | | RUNNER-002 | RUNNER-001 |
 | DIAG-002 | DIAG-001 | | SPEL-004 | SPEL-003 |
 | DIAG-003 | DIAG-004 | | SPEL-006 | CREATE-004 |
+| BUILD-006 | removed (see below) | | RUNNER-003 | removed (see below) |
 | TNODE-007 | TNODE-005 | | TRPC-004 | TRPC-003 |
 | TRPC-008 | TRPC-007 | | BCSETUP-003 | BCSETUP-002 |
 | BCSETUP-005 | BCSETUP-004 | | BCSETUP-008 | BCSETUP-006 |
@@ -130,3 +132,10 @@ are steps of that scenario now.
 CLI-005 checked that `setup --wallet-install`, a flag removed several releases ago, is
 rejected. Any unknown flag is rejected by the argument parser, so the scenario no longer
 tested anything specific.
+
+BUILD-006 checked `setup --prebuilt` (downloading published LEZ binaries). Scaffold 0.6
+builds the pinned LEZ from source only, and the flag is gone.
+
+RUNNER-003 checked that the template's runners reject bad input without a panic. The
+template now ships LEZ's own `examples/program_deployment` runners unchanged, and those
+`unwrap()` their arguments by design; scaffold no longer owns that code.

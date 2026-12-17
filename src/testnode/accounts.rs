@@ -40,20 +40,21 @@ pub enum ReadAt {
 pub enum AccountValue {
     /// The account exists (has been written at least once).
     Present {
-        /// Canonical borsh encoding of the account
-        /// (`program_owner [u32;8]`, `balance u128`, `data Vec<u8>`,
-        /// `nonce u128`), base64 — lossless for byte-level comparisons.
+        /// Canonical encoding of the account — nonce (u128 LE), then each
+        /// actor state as (program id, u32 length, bytes) in program-id
+        /// order — base64. Lossless for byte-level comparisons.
         encoded: String,
-        /// Program owner as hex of the 32 little-endian bytes.
-        program_owner: String,
+        /// Native-token balance: the native token program's actor state
+        /// (u128 LE), 0 when the account holds none.
         balance: u128,
         nonce: u128,
-        /// Account data bytes, base64 (lossless).
-        data: String,
+        /// Actor states by program id (base58), each base64.
+        actor_states: std::collections::BTreeMap<String, String>,
+        /// Total bytes across all actor states.
         data_len: usize,
     },
-    /// The account has never been written: the node returned the default
-    /// account (zero balance, zero nonce, empty data, default owner).
+    /// The account has never been written: the node returned no account,
+    /// or an empty one (zero nonce, no actor states).
     Missing,
     /// The node returned a payload this client could not decode. The raw
     /// JSON is preserved for inspection.
@@ -95,8 +96,7 @@ pub struct ProofRead {
     pub block_id: u64,
     /// `None` when the node does not know the commitment.
     pub proof: Option<ProofValue>,
-    /// Commitment-set root the proof verifies against, hex. `None` on
-    /// pre-v0.2.4 nodes, whose `getProofForCommitment` does not return it.
+    /// Commitment-set root the proof verifies against, hex.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub root: Option<String>,
 }
@@ -165,54 +165,37 @@ impl TestNodeClient {
         })
     }
 
-    /// LEZ v0.2.4 replaced `getProofForCommitment(c)` with the batched
-    /// `getProofsAndRoot([c, …])`, which answers `[[proof | null, …], root]`.
-    /// Older nodes answer the batched call with "method not found"; fall
-    /// back to the single-commitment call for them.
+    /// `getProofsAndRoot(commitments, message_positions)` answers
+    /// `[[proof | null, …], [message proof …], root]`; scaffold asks for one
+    /// commitment and no message leaves.
     fn fetch_proof(
         &self,
         commitment: &[u64],
     ) -> Result<(Option<ProofValue>, Option<String>), RpcError> {
-        const METHOD_NOT_FOUND: i64 = -32601;
         let operation = "getProofsAndRoot";
         let malformed = |message: String| RpcError::Other {
             operation: operation.to_string(),
             message,
         };
-        match self.call(operation, json!([[commitment]])) {
-            Ok(result) => {
-                let pair = result
-                    .as_array()
-                    .filter(|items| items.len() == 2)
-                    .ok_or_else(|| malformed(format!("expected [proofs, root], got {result}")))?;
-                let proof = match pair[0].as_array().map(Vec::as_slice) {
-                    Some([Value::Null]) => None,
-                    Some([proof]) => Some(parse_proof(proof).map_err(malformed)?),
-                    _ => return Err(malformed(format!("expected one proof, got {}", pair[0]))),
-                };
-                let root = byte_array(&pair[1])
-                    .filter(|bytes| bytes.len() == 32)
-                    .map(|bytes| crate::hex(&bytes))
-                    .ok_or_else(|| malformed(format!("root is not 32 bytes: {}", pair[1])))?;
-                Ok((proof, Some(root)))
-            }
-            Err(RpcError::JsonRpc {
-                code: Some(METHOD_NOT_FOUND),
-                ..
-            }) => {
-                let result = self.call("getProofForCommitment", json!([commitment]))?;
-                match result {
-                    Value::Null => Ok((None, None)),
-                    other => parse_proof(&other)
-                        .map(|proof| (Some(proof), None))
-                        .map_err(|message| RpcError::Other {
-                            operation: "getProofForCommitment".to_string(),
-                            message,
-                        }),
-                }
-            }
-            Err(err) => Err(err),
-        }
+        let result = self.call(operation, json!([[commitment], []]))?;
+        let parts = result
+            .as_array()
+            .filter(|items| items.len() == 3)
+            .ok_or_else(|| {
+                malformed(format!(
+                    "expected [proofs, message proofs, root], got {result}"
+                ))
+            })?;
+        let proof = match parts[0].as_array().map(Vec::as_slice) {
+            Some([Value::Null]) => None,
+            Some([proof]) => Some(parse_proof(proof).map_err(malformed)?),
+            _ => return Err(malformed(format!("expected one proof, got {}", parts[0]))),
+        };
+        let root = byte_array(&parts[2])
+            .filter(|bytes| bytes.len() == 32)
+            .map(|bytes| crate::hex(&bytes))
+            .ok_or_else(|| malformed(format!("root is not 32 bytes: {}", parts[2])))?;
+        Ok((proof, Some(root)))
     }
 
     fn fetch_account_value(&self, account_id: &str) -> Result<AccountValue, RpcError> {
@@ -264,96 +247,66 @@ impl TestNodeClient {
     }
 }
 
+/// Program id of the native token program, whose actor state on an account
+/// is that account's balance (all zeros, base58).
+pub const NATIVE_TOKEN_PROGRAM_ID: &str = "11111111111111111111111111111111";
+
 fn parse_account_value(value: &Value) -> AccountValue {
-    let Some(object) = value.as_object() else {
-        return AccountValue::DecodeError {
-            message: "account payload is not a JSON object".to_string(),
-            raw: value.clone(),
-        };
-    };
-
-    let balance = match super::blocks::read_u128(object.get("balance")) {
-        Some(balance) => balance,
-        None => {
-            return AccountValue::DecodeError {
-                message: "missing or non-numeric `balance`".to_string(),
-                raw: value.clone(),
-            }
-        }
-    };
-    let nonce = match super::blocks::read_u128(object.get("nonce")) {
-        Some(nonce) => nonce,
-        None => {
-            return AccountValue::DecodeError {
-                message: "missing or non-numeric `nonce`".to_string(),
-                raw: value.clone(),
-            }
-        }
-    };
-    let program_owner: Option<Vec<u32>> = object
-        .get("program_owner")
-        .and_then(Value::as_array)
-        .map(|words| {
-            words
-                .iter()
-                .map(|word| word.as_u64().and_then(|w| u32::try_from(w).ok()))
-                .collect::<Option<Vec<u32>>>()
-        })
-        .unwrap_or_default();
-    let Some(program_owner) = program_owner.filter(|words| words.len() == 8) else {
-        return AccountValue::DecodeError {
-            message: "missing or malformed `program_owner` (expected 8 u32 words)".to_string(),
-            raw: value.clone(),
-        };
-    };
-    let data: Option<Vec<u8>> = object
-        .get("data")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .map(|item| item.as_u64().and_then(|byte| u8::try_from(byte).ok()))
-                .collect::<Option<Vec<u8>>>()
-        })
-        .unwrap_or(Some(Vec::new()));
-    let Some(data) = data else {
-        return AccountValue::DecodeError {
-            message: "`data` is not a byte array".to_string(),
-            raw: value.clone(),
-        };
-    };
-
-    let is_default = balance == 0
-        && nonce == 0
-        && data.is_empty()
-        && program_owner.iter().all(|word| *word == 0);
-    if is_default {
+    if value.is_null() {
         return AccountValue::Missing;
     }
-
-    // Canonical borsh of the account: program_owner words LE, balance u128
-    // LE, Vec<u8> data (u32 len + bytes), nonce u128 LE.
-    let mut encoded = Vec::with_capacity(32 + 16 + 4 + data.len() + 16);
-    for word in &program_owner {
-        encoded.extend_from_slice(&word.to_le_bytes());
+    let decode_error = |message: &str| AccountValue::DecodeError {
+        message: message.to_string(),
+        raw: value.clone(),
+    };
+    let Some(object) = value.as_object() else {
+        return decode_error("account payload is not a JSON object");
+    };
+    let Some(nonce) = super::blocks::read_u128(object.get("nonce")) else {
+        return decode_error("missing or non-numeric `nonce`");
+    };
+    let empty = serde_json::Map::new();
+    let states_json = match object.get("data").map(|data| data.get("actor_states")) {
+        None | Some(None) => &empty,
+        Some(Some(states)) => match states.as_object() {
+            Some(states) => states,
+            None => return decode_error("`data.actor_states` is not an object"),
+        },
+    };
+    let mut states: std::collections::BTreeMap<String, Vec<u8>> = Default::default();
+    for (program, bytes) in states_json {
+        let Some(bytes) = byte_array(bytes) else {
+            return decode_error("an actor state is not a byte array");
+        };
+        states.insert(program.clone(), bytes);
     }
-    encoded.extend_from_slice(&balance.to_le_bytes());
-    encoded.extend_from_slice(&(data.len() as u32).to_le_bytes());
-    encoded.extend_from_slice(&data);
-    encoded.extend_from_slice(&nonce.to_le_bytes());
+    if nonce == 0 && states.is_empty() {
+        return AccountValue::Missing;
+    }
+    let balance = match states.get(NATIVE_TOKEN_PROGRAM_ID) {
+        None => 0,
+        Some(bytes) => match <[u8; 16]>::try_from(bytes.as_slice()) {
+            Ok(raw) => u128::from_le_bytes(raw),
+            Err(_) => return decode_error("the native token state is not 16 bytes"),
+        },
+    };
 
-    let owner_bytes: Vec<u8> = program_owner
-        .iter()
-        .flat_map(|word| word.to_le_bytes())
-        .collect();
-
+    let mut encoded = nonce.to_le_bytes().to_vec();
+    for (program, bytes) in &states {
+        encoded.extend_from_slice(program.as_bytes());
+        encoded.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        encoded.extend_from_slice(bytes);
+    }
+    let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
     AccountValue::Present {
-        encoded: base64::engine::general_purpose::STANDARD.encode(&encoded),
-        program_owner: crate::hex(&owner_bytes),
+        encoded: b64(&encoded),
         balance,
         nonce,
-        data: base64::engine::general_purpose::STANDARD.encode(&data),
-        data_len: data.len(),
+        data_len: states.values().map(Vec::len).sum(),
+        actor_states: states
+            .iter()
+            .map(|(program, bytes)| (program.clone(), b64(bytes)))
+            .collect(),
     }
 }
 
@@ -430,22 +383,22 @@ mod tests {
     use super::*;
     use crate::testnode::test_support::FakeNode;
 
+    /// Native balance 10_000 plus a 3-byte state under another program.
     fn present_account() -> Value {
+        let mut balance = vec![0_u8; 16];
+        balance[..2].copy_from_slice(&10_000_u16.to_le_bytes());
         json!({
-            "program_owner": [1, 0, 0, 0, 0, 0, 0, 0],
-            "balance": 10_000,
-            "data": [1, 2, 3],
             "nonce": 7,
+            "data": { "actor_states": {
+                NATIVE_TOKEN_PROGRAM_ID: balance,
+                "7timEoFDdtDAjQdKWNB5GFAHBAtZy6j1hfu6UKvjoki2": [1, 2, 3],
+            } },
         })
     }
 
+    /// `getAccount` answers `null` for an account never written.
     fn default_account() -> Value {
-        json!({
-            "program_owner": [0, 0, 0, 0, 0, 0, 0, 0],
-            "balance": 0,
-            "data": [],
-            "nonce": 0,
-        })
+        Value::Null
     }
 
     #[test]
@@ -463,30 +416,24 @@ mod tests {
             AccountValue::Present {
                 balance,
                 nonce,
-                data,
+                actor_states,
                 data_len,
                 encoded,
-                program_owner,
             } => {
                 assert_eq!(balance, 10_000);
                 assert_eq!(nonce, 7);
-                assert_eq!(data_len, 3);
+                assert_eq!(data_len, 16 + 3);
+                assert_eq!(actor_states.len(), 2);
                 assert_eq!(
                     base64::engine::general_purpose::STANDARD
-                        .decode(data)
+                        .decode(&actor_states["7timEoFDdtDAjQdKWNB5GFAHBAtZy6j1hfu6UKvjoki2"])
                         .unwrap(),
                     vec![1, 2, 3]
                 );
-                assert!(program_owner.starts_with("01000000"));
-                // Lossless canonical borsh: owner(32) + balance(16) +
-                // len(4) + data(3) + nonce(16).
                 let encoded_bytes = base64::engine::general_purpose::STANDARD
                     .decode(encoded)
                     .unwrap();
-                assert_eq!(encoded_bytes.len(), 32 + 16 + 4 + 3 + 16);
-                assert_eq!(encoded_bytes[0], 1); // first owner word LE
-                assert_eq!(encoded_bytes[32], 0x10); // balance 10000 = 0x2710 LE
-                assert_eq!(encoded_bytes[33], 0x27);
+                assert_eq!(encoded_bytes[0], 7, "nonce first, LE");
             }
             other => panic!("expected Present, got {other:?}"),
         }
@@ -509,7 +456,7 @@ mod tests {
     fn malformed_account_reports_decode_error_with_raw_payload() {
         let node = FakeNode::start(|method, _| match method {
             "getLastBlockId" => json!(9),
-            "getAccount" => json!({ "balance": "not-a-number" }),
+            "getAccount" => json!({ "nonce": "not-a-number" }),
             other => panic!("unexpected method {other}"),
         });
 
@@ -517,8 +464,8 @@ mod tests {
         let read = client.account("someid", ReadAt::Latest).unwrap();
         match read.value {
             AccountValue::DecodeError { message, raw } => {
-                assert!(message.contains("balance"), "{message}");
-                assert_eq!(raw["balance"], json!("not-a-number"));
+                assert!(message.contains("nonce"), "{message}");
+                assert_eq!(raw["nonce"], json!("not-a-number"));
             }
             other => panic!("expected DecodeError, got {other:?}"),
         }
@@ -577,52 +524,13 @@ mod tests {
 
         let node = FakeNode::start(move |method, _| match method {
             "getLastBlockId" => json!(counter_for_node.fetch_add(1, Ordering::Relaxed)),
-            "getAccount" => json!({
-                "program_owner": [0,0,0,0,0,0,0,0],
-                "balance": 0,
-                "data": [],
-                "nonce": 0,
-            }),
+            "getAccount" => Value::Null,
             other => panic!("unexpected method {other}"),
         });
 
         let client = TestNodeClient::new(&node.url);
         let err = client.account("someid", ReadAt::Latest).unwrap_err();
         assert!(err.message().contains("head kept advancing"), "{err}");
-    }
-
-    #[test]
-    fn proof_read_falls_back_to_get_proof_for_commitment() {
-        let commitment_hex = "ab".repeat(32);
-        let node = FakeNode::start(|method, params| match method {
-            "getLastBlockId" => json!(20),
-            "getProofsAndRoot" => {
-                json!({"__jsonrpc_error": {"code": -32601, "message": "Method not found"}})
-            }
-            "getProofForCommitment" => {
-                // Commitment arrives as an array of 32 numbers.
-                let bytes = params[0].as_array().unwrap();
-                assert_eq!(bytes.len(), 32);
-                if bytes[0].as_u64() == Some(0xAB) {
-                    json!([3, [vec![1_u8; 32], vec![2_u8; 32]]])
-                } else {
-                    Value::Null
-                }
-            }
-            other => panic!("unexpected method {other}"),
-        });
-
-        let client = TestNodeClient::new(&node.url);
-
-        let read = client.proof(&commitment_hex, ReadAt::Latest).unwrap();
-        assert_eq!(read.block_id, 20);
-        let proof = read.proof.expect("proof present");
-        assert_eq!(proof.leaf_index, 3);
-        assert_eq!(proof.path.len(), 2);
-        assert_eq!(proof.path[0], "01".repeat(32));
-
-        let missing = client.proof(&"cd".repeat(32), ReadAt::Latest).unwrap();
-        assert!(missing.proof.is_none());
     }
 
     #[test]
@@ -641,7 +549,8 @@ mod tests {
                 } else {
                     Value::Null
                 };
-                json!([[proof], vec![9_u8; 32]])
+                assert_eq!(params[1], json!([]), "no message leaves");
+                json!([[proof], [], vec![9_u8; 32]])
             }
             other => panic!("unexpected method {other}"),
         });

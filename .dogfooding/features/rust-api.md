@@ -60,8 +60,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ### Expected
 `Project::open(root)` loads a project from an explicit root, and `Project::discover(dir)`
 walks upward to find `scaffold.toml`. `project.paths()` reports the cache root and which layer
-supplied it, the pinned checkouts, vendored binaries, wallet home, localnet state and log, and
-the circuits dir, whether or not they exist yet. `project.localnet_status()` returns the same
+supplied it, the pinned checkouts, vendored binaries, wallet home, localnet state, log and
+home (`.scaffold/localnet/home`), and the deployments record
+(`.scaffold/state/deployments.json`), whether or not they exist yet. `project.localnet_status()` returns the same
 model as `localnet status --json`.
 
 ### Preconditions

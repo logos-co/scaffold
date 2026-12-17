@@ -2,16 +2,16 @@ name: Scaffold E2E environment
 description: >
   Shared bootstrap for the heavy workflows (template-e2e, guest-reproducibility):
   Rust + cargo cache, the scaffold bootstrap cache, the system
-  packages LEZ needs, a release build of the CLI, the pinned circuits release,
-  and the Risc Zero toolchain.
+  packages LEZ needs, a release build of the CLI, and the Risc Zero
+  toolchain.
 
 inputs:
   cargo-risczero-version:
     description: >
       cargo-risczero version to install. Keep in step with the version
-      `doctor` recommends (src/doctor_checks.rs) and the risc0-build version
-      the templates depend on.
-    default: "3.0.5"
+      `doctor` recommends (src/doctor_checks.rs) and the risc0-zkvm version
+      the pinned LEZ locks (3.1.0 for LEZ v0.4.1).
+    default: "3.1.0"
 
 runs:
   using: composite
@@ -28,18 +28,16 @@ runs:
 
     # The bootstrap cache holds:
     #   ~/.cache/logos-scaffold — the cloned lez/spel repos and their target/.
-    #   ~/.logos-blockchain-circuits — the circuits release scaffold provisions.
     #   ~/.cache/logos/blockchain — the circuits release the
     #     logos-blockchain-circuits-*-sys crates download for themselves (their
-    #     `prebuilt` feature; a different version from the one above) and
-    #     declare as `rerun-if-changed`. Without it, every run re-downloads it,
+    #     `prebuilt` feature) and declare as `rerun-if-changed`. Without it, every run re-downloads it,
     #     those build scripts rerun, and everything above them in LEZ and spel
     #     recompiles despite the warm target/ dirs (~3 min per job). The fresh
     #     unpack also leaves directory mtimes newer than the first cargo
     #     invocation's fingerprint, so `build` recompiles the sequencer a
     #     second time.
-    # Keyed on constants.rs, so a pin or circuits-version bump starts from
-    # scratch while same-pin runs stay warm.
+    # Keyed on constants.rs, so a pin bump starts from scratch while same-pin
+    # runs stay warm.
     # Unlike the cargo cache this one saves from PRs too: it only saves on a
     # miss, which in a PR means a pin bump, and that PR's later pushes need it.
     # The master runs of template-e2e warm it for everyone else after merge.
@@ -48,7 +46,6 @@ runs:
       with:
         path: |
           ~/.cache/logos-scaffold
-          ~/.logos-blockchain-circuits
           ~/.cache/logos/blockchain
         key: scaffold-bootstrap-${{ runner.os }}-${{ hashFiles('src/constants.rs') }}
 
@@ -61,28 +58,6 @@ runs:
     - name: Build scaffold CLI
       shell: bash
       run: cargo build --release --locked --bin logos-scaffold
-
-    # The LEZ standalone build chain (logos-blockchain-{pol,poc,poq,zksign})
-    # reads circuit keys at compile time. setup's preflight requires the
-    # release on disk, so fetch the version pinned in constants.rs and export
-    # LOGOS_BLOCKCHAIN_CIRCUITS for every subsequent step.
-    - name: Fetch logos-blockchain-circuits release
-      shell: bash
-      run: |
-        set -euo pipefail
-        ver="$(sed -n 's/.*DEFAULT_CIRCUITS_VERSION: &str = "\([^"]*\)".*/\1/p' src/constants.rs)"
-        if [ -z "$ver" ]; then echo "::error::could not parse DEFAULT_CIRCUITS_VERSION"; exit 1; fi
-        dest="$HOME/.logos-blockchain-circuits"
-        if [ -f "$dest/pol/verification_key.json" ]; then
-          echo "circuits already cached at $dest"
-        else
-          url="https://github.com/logos-blockchain/logos-blockchain-circuits/releases/download/v${ver}/logos-blockchain-circuits-v${ver}-linux-x86_64.tar.gz"
-          echo "downloading $url"
-          mkdir -p "$dest"
-          curl -fL --retry 3 -o "$RUNNER_TEMP/circuits.tar.gz" "$url"
-          tar -xzf "$RUNNER_TEMP/circuits.tar.gz" -C "$dest" --strip-components=1
-        fi
-        echo "LOGOS_BLOCKCHAIN_CIRCUITS=$dest" >> "$GITHUB_ENV"
 
     # Three rzup components, all required:
     #   rust — the rendered project's methods crate cross-compiles its guest

@@ -5,11 +5,11 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, bail, Context};
+use anyhow::{bail, Context};
 
-use crate::circuits::ensure_circuits_for_project;
 use crate::constants::SEQUENCER_BIN_REL_PATH;
 use crate::error::{LocalnetError, ResetError};
+use crate::lez::{ensure_sequencer_home, localnet_network_config, sequencer_start_args};
 use crate::model::{
     LocalnetLogsReport, LocalnetOwnership, LocalnetState, LocalnetStatusReport, Project,
 };
@@ -18,9 +18,6 @@ use crate::process::{
     spawn_to_log, wait_for_pid_exit,
 };
 use crate::project::{ensure_dir_exists, find_project_root, load_project, resolve_repo_path};
-use crate::sequencer_config::{
-    apply_common_runtime_overrides, loopback_listen_args, patch_runtime_sequencer_config,
-};
 use crate::state::{read_localnet_state, write_localnet_state};
 use crate::DynResult;
 
@@ -79,6 +76,8 @@ pub(crate) fn build_localnet_status_for_project(project: &Project) -> LocalnetSt
 /// Project-derived paths and addresses every localnet operation needs.
 pub(crate) struct LocalnetContext {
     pub(crate) lez: PathBuf,
+    /// The sequencer home: config, keys and chain database.
+    pub(crate) home: PathBuf,
     pub(crate) state_path: PathBuf,
     pub(crate) log_path: PathBuf,
     pub(crate) localnet_addr: String,
@@ -92,12 +91,20 @@ pub(crate) fn localnet_context(project: &Project) -> DynResult<LocalnetContext> 
     fs::create_dir_all(&logs_dir)?;
     Ok(LocalnetContext {
         lez: resolve_repo_path(project, &project.config.lez, "lez")?,
+        home: sequencer_home(project),
         state_path: project.root.join(".scaffold/state/localnet.state"),
         log_path: logs_dir.join("sequencer.log"),
         localnet_addr: format!("127.0.0.1:{localnet_port}"),
         localnet_port,
         risc0_dev_mode: project.config.localnet.risc0_dev_mode,
     })
+}
+
+/// The project's sequencer home (config, keys, chain database). Inside the
+/// project, so two projects never share a chain and `reset` wipes only this
+/// project's.
+pub(crate) fn sequencer_home(project: &Project) -> PathBuf {
+    project.root.join(".scaffold/localnet/home")
 }
 
 /// Result of a localnet start, exposed through the public API.
@@ -134,16 +141,7 @@ pub(crate) fn localnet_start_for_project(
     timeout_sec: u64,
 ) -> DynResult<LocalnetStartOutcome> {
     let ctx = localnet_context(project)?;
-    ensure_circuits_for_project(project)?;
-    let (pid, reused) = start_localnet(
-        &ctx.lez,
-        &ctx.state_path,
-        &ctx.log_path,
-        timeout_sec,
-        ctx.localnet_port,
-        ctx.risc0_dev_mode,
-        &ctx.localnet_addr,
-    )?;
+    let (pid, reused) = start_localnet(&ctx, timeout_sec)?;
     Ok(LocalnetStartOutcome {
         pid,
         reused,
@@ -176,14 +174,8 @@ pub(crate) fn localnet_reset_for_project(
     reset_wallet: bool,
     verify_timeout_sec: u64,
 ) -> DynResult<()> {
-    let ctx = localnet_context(project)?;
-    ensure_circuits_for_project(project)?;
     cmd_localnet_reset(
         project,
-        &ctx.lez,
-        &ctx.state_path,
-        &ctx.log_path,
-        &ctx.localnet_addr,
         ResetOptions {
             dry_run: false,
             yes: true,
@@ -198,16 +190,7 @@ fn cmd_localnet_in_project(project: &Project, action: LocalnetAction) -> DynResu
 
     match action {
         LocalnetAction::Start { timeout_sec } => {
-            ensure_circuits_for_project(project)?;
-            let (pid, _) = start_localnet(
-                &ctx.lez,
-                &ctx.state_path,
-                &ctx.log_path,
-                timeout_sec,
-                ctx.localnet_port,
-                ctx.risc0_dev_mode,
-                &ctx.localnet_addr,
-            )?;
+            let (pid, _) = start_localnet(&ctx, timeout_sec)?;
             println!("localnet ready (sequencer pid={pid})");
             Ok(())
         }
@@ -229,24 +212,15 @@ fn cmd_localnet_in_project(project: &Project, action: LocalnetAction) -> DynResu
             yes,
             reset_wallet,
             verify_timeout_sec,
-        } => {
-            if yes && !dry_run {
-                ensure_circuits_for_project(project)?;
-            }
-            cmd_localnet_reset(
-                project,
-                &ctx.lez,
-                &ctx.state_path,
-                &ctx.log_path,
-                &ctx.localnet_addr,
-                ResetOptions {
-                    dry_run,
-                    yes,
-                    reset_wallet,
-                    verify_timeout_sec,
-                },
-            )
-        }
+        } => cmd_localnet_reset(
+            project,
+            ResetOptions {
+                dry_run,
+                yes,
+                reset_wallet,
+                verify_timeout_sec,
+            },
+        ),
     }
 }
 
@@ -286,15 +260,17 @@ fn cmd_localnet_stop_outside_project() -> DynResult<()> {
 /// Spawn (or reuse) the sequencer and wait for readiness. Returns
 /// `(pid, reused)`; does not print success lines so the public API stays
 /// quiet — callers print their own confirmation.
-fn start_localnet(
-    lez: &Path,
-    state_path: &Path,
-    log_path: &Path,
-    timeout_sec: u64,
-    localnet_port: u16,
-    risc0_dev_mode: bool,
-    localnet_addr: &str,
-) -> DynResult<(u32, bool)> {
+fn start_localnet(ctx: &LocalnetContext, timeout_sec: u64) -> DynResult<(u32, bool)> {
+    let LocalnetContext {
+        lez,
+        home,
+        state_path,
+        log_path,
+        localnet_addr,
+        localnet_port,
+        risc0_dev_mode,
+    } = ctx;
+    let (localnet_port, risc0_dev_mode) = (*localnet_port, *risc0_dev_mode);
     ensure_dir_exists(lez, "lez")?;
     let sequencer_bin = lez.join(SEQUENCER_BIN_REL_PATH);
     if !sequencer_bin.exists() {
@@ -337,25 +313,14 @@ fn start_localnet(
         bail!("{message}");
     }
 
-    let state_dir = state_path.parent().ok_or_else(|| {
-        anyhow!(
-            "localnet state path has no parent directory: {}",
-            state_path.display()
-        )
-    })?;
-    let patched_config_path = prepare_sequencer_config(lez, state_dir, localnet_port)?;
+    // First start (or first after a reset): create the home from LEZ's
+    // local network config, whose genesis funds the dev account `wallet
+    // topup` spends from.
+    ensure_sequencer_home(&sequencer_bin, home, &localnet_network_config(lez)?)?;
 
-    // Use a path relative to lez (the child's cwd), not relative to the
-    // parent's cwd.  `current_dir(lez)` applies before exec, so a parent-
-    // relative path like `.scaffold/cache/repos/lez/target/release/…`
-    // would be resolved inside lez and fail with ENOENT. The patched config
-    // path is absolute (under the project's `.scaffold/state/`), so it is
-    // unaffected by the cwd switch.
-    let mut sequencer_cmd = Command::new(format!("./{SEQUENCER_BIN_REL_PATH}"));
+    let mut sequencer_cmd = Command::new(&sequencer_bin);
     sequencer_cmd
-        .current_dir(lez)
-        .arg(&patched_config_path)
-        .args(loopback_listen_args(&lez.join(SEQUENCER_BIN_REL_PATH)))
+        .args(sequencer_start_args(home, localnet_port))
         .env("RUST_LOG", "info")
         .env("RISC0_DEV_MODE", if risc0_dev_mode { "1" } else { "0" });
 
@@ -408,7 +373,15 @@ fn wait_for_readiness(
     log_path: &Path,
     localnet_addr: &str,
 ) -> DynResult<()> {
-    let deadline = Instant::now() + Duration::from_secs(timeout_sec.max(1));
+    // `timeout_sec` bounds a start that makes no progress, not one that is
+    // busy: before it serves RPC, the standalone sequencer re-executes every
+    // block it stored (its mocked Bedrock never finalizes a snapshot), so a
+    // restart takes longer the older the chain. A growing log is progress.
+    let idle_limit = Duration::from_secs(timeout_sec.max(1));
+    let started = Instant::now();
+    let mut deadline = started + idle_limit;
+    let mut log_len = log_len_of(log_path);
+    let mut announced = false;
 
     loop {
         let running = pid_running(pid);
@@ -425,6 +398,19 @@ fn wait_for_readiness(
             .into());
         }
 
+        let now_len = log_len_of(log_path);
+        if now_len != log_len {
+            log_len = now_len;
+            deadline = Instant::now() + idle_limit;
+            if !announced && started.elapsed() >= Duration::from_secs(5) {
+                announced = true;
+                println!(
+                    "sequencer is replaying its chain before serving RPC (this grows with the \
+                     chain's age; `logos-scaffold localnet reset` starts a fresh one)…"
+                );
+            }
+        }
+
         if Instant::now() >= deadline {
             return Err(LocalnetError::StartTimeout {
                 timeout_sec,
@@ -436,6 +422,10 @@ fn wait_for_readiness(
 
         thread::sleep(Duration::from_millis(200));
     }
+}
+
+fn log_len_of(log_path: &Path) -> u64 {
+    fs::metadata(log_path).map(|m| m.len()).unwrap_or(0)
 }
 
 /// Stop the tracked sequencer (if any). Non-printing core shared by the CLI
@@ -705,39 +695,6 @@ fn build_status_report(
     }
 }
 
-/// Produce a sequencer config patched for scaffold's localnet — port set to
-/// the project's configured port and `max_block_size` widened so the bundled
-/// deploy flow fits in a single block — and return the absolute path to the
-/// patched file. The pinned LEZ version does not accept `--port` as a CLI flag
-/// — it reads everything from the config file passed as its first argument.
-///
-/// The patched copy is written under `dest_dir` (the project's
-/// `.scaffold/state/`), **not** back into the vendored LEZ checkout. Writing
-/// into the vendored repo would silently break three invariants the rest of
-/// scaffold relies on:
-///   1. `git_clean(lez)` would always report dirty, disabling the
-///      `AutoRecloneIfClean` safety net in `reconcile_repo_source` for cache
-///      repos.
-///   2. A `git checkout` during a pin bump would discard the patch, leaving
-///      the next `localnet start` running against unmodified upstream config
-///      until scaffold re-patches.
-///   3. `git status` in the LEZ tree would be permanently dirty after the
-///      first `localnet start`, hiding genuine local edits.
-///
-/// Block-size bump: the upstream debug config caps `max_block_size` at 1 MiB,
-/// which a `lgs deploy` of the default template (5 risc0 guest ELFs ≈ 360 KiB
-/// each) overflows on the second block — and the pinned sequencer crashes
-/// rather than carrying the deferred tx forward. Until LEZ stops aborting on
-/// deferral, scaffold widens the limit so the documented first-success path
-/// fits in a single block.
-fn prepare_sequencer_config(lez: &Path, dest_dir: &Path, port: u16) -> DynResult<PathBuf> {
-    let (dest_path, _) = patch_runtime_sequencer_config(lez, dest_dir, |obj| {
-        apply_common_runtime_overrides(obj, port);
-        Ok(())
-    })?;
-    Ok(dest_path)
-}
-
 fn read_log_tail(log_path: &Path, tail: usize) -> String {
     let Ok(content) = fs::read_to_string(log_path) else {
         return format!("<log file missing: {}>", log_path.display());
@@ -756,7 +713,6 @@ fn read_log_tail(log_path: &Path, tail: usize) -> String {
 
 fn cmd_localnet_reset_dry_run(
     project: &Project,
-    lez: &Path,
     state_path: &Path,
     log_path: &Path,
     localnet_addr: &str,
@@ -769,7 +725,7 @@ fn cmd_localnet_reset_dry_run(
         verify_timeout_sec,
         ..
     } = opts;
-    // `lez` and `sequencer_bin` come out of the cache-root resolver, which can
+    // `sequencer_bin` comes out of the cache-root resolver, which can
     // return either an absolute path (env override, explicit absolute
     // `[repos.lez].path`, or scaffold default cache layer) or a path relative
     // to `project.root` (the portable default for vendored / new projects).
@@ -783,7 +739,7 @@ fn cmd_localnet_reset_dry_run(
             project.root.join(p)
         }
     };
-    let rocksdb_path = abs(&lez.join("rocksdb"));
+    let home = sequencer_home(project);
     let sequencer_bin_abs = abs(sequencer_bin);
 
     println!("dry-run: localnet reset (no changes made)");
@@ -792,9 +748,13 @@ fn cmd_localnet_reset_dry_run(
         state_path.display()
     );
     println!(
-        "planned: delete sequencer DB at {} (exists: {})",
-        rocksdb_path.display(),
-        rocksdb_path.exists()
+        "planned: delete sequencer home (config, keys, chain DB) at {} (exists: {})",
+        home.display(),
+        home.exists()
+    );
+    println!(
+        "planned: forget the programs deployed on it ({})",
+        crate::commands::deployments::DEPLOYMENTS_REL
     );
     if reset_wallet {
         let wallet_path = project.root.join(&project.config.wallet_home_dir);
@@ -872,27 +832,22 @@ pub(crate) struct ResetOptions {
     pub(crate) verify_timeout_sec: u64,
 }
 
-pub(crate) fn cmd_localnet_reset(
-    project: &Project,
-    lez: &Path,
-    state_path: &Path,
-    log_path: &Path,
-    localnet_addr: &str,
-    opts: ResetOptions,
-) -> DynResult<()> {
+pub(crate) fn cmd_localnet_reset(project: &Project, opts: ResetOptions) -> DynResult<()> {
     let ResetOptions {
         dry_run,
         yes,
         reset_wallet,
         verify_timeout_sec,
     } = opts;
-    let localnet_port = project.config.localnet.port;
+    let ctx = localnet_context(project)?;
+    let (state_path, log_path, localnet_addr) =
+        (&ctx.state_path, &ctx.log_path, &ctx.localnet_addr);
+    let localnet_port = ctx.localnet_port;
 
-    let sequencer_bin = lez.join(SEQUENCER_BIN_REL_PATH);
+    let sequencer_bin = ctx.lez.join(SEQUENCER_BIN_REL_PATH);
     if dry_run {
         return cmd_localnet_reset_dry_run(
             project,
-            lez,
             state_path,
             log_path,
             localnet_addr,
@@ -939,18 +894,10 @@ pub(crate) fn cmd_localnet_reset(
         }
     })?;
 
-    reset_cleanup(project, lez, state_path, reset_wallet)?;
+    reset_cleanup(project, state_path, reset_wallet)?;
 
     println!("starting sequencer…");
-    let (pid, _) = start_localnet(
-        lez,
-        state_path,
-        log_path,
-        20,
-        localnet_port,
-        project.config.localnet.risc0_dev_mode,
-        localnet_addr,
-    )?;
+    let (pid, _) = start_localnet(&ctx, 20)?;
     println!("localnet ready (sequencer pid={pid})");
 
     println!("waiting for block production…");
@@ -960,14 +907,10 @@ pub(crate) fn cmd_localnet_reset(
 /// Deletes on-disk state so the next start begins with a fresh chain.
 /// Extracted from `cmd_localnet_reset` so it can be unit-tested without
 /// invoking setup or starting a real sequencer.
-fn reset_cleanup(
-    project: &Project,
-    lez: &Path,
-    state_path: &Path,
-    reset_wallet: bool,
-) -> DynResult<()> {
-    let rocksdb_path = lez.join("rocksdb");
-    remove_dir_if_exists(&rocksdb_path, "sequencer DB")?;
+fn reset_cleanup(project: &Project, state_path: &Path, reset_wallet: bool) -> DynResult<()> {
+    remove_dir_if_exists(&sequencer_home(project), "sequencer home")?;
+    // The chain is gone, so are the programs deployed on it.
+    crate::commands::deployments::clear_deployments(&project.root)?;
 
     if reset_wallet {
         let wallet_path = project.root.join(&project.config.wallet_home_dir);
@@ -1140,17 +1083,11 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        prepare_sequencer_config, reset_cleanup, rzup_home, verify_block_production,
-        wait_for_pid_exit, wait_for_port_free,
+        reset_cleanup, rzup_home, verify_block_production, wait_for_pid_exit, wait_for_port_free,
     };
     use crate::commands::wallet_support::wallet_state_path;
-    use crate::constants::SEQUENCER_CONFIG_REL_PATH;
     use crate::error::ResetError;
-    use crate::model::{
-        Config, FrameworkConfig, FrameworkIdlConfig, LocalnetConfig, Project, RepoRef, RunConfig,
-    };
-    use crate::repo::git_clean;
-    use std::process::Command;
+    use crate::model::{Config, FrameworkConfig, LocalnetConfig, Project, RepoRef, RunConfig};
 
     fn make_test_project(temp: &tempfile::TempDir) -> (Project, PathBuf) {
         let lez_dir = temp.path().join(".scaffold/cache/repos/lez");
@@ -1175,14 +1112,8 @@ mod tests {
             basecamp_repo: None,
             lgpm_repo: None,
             wallet_home_dir: ".scaffold/wallet".to_string(),
-            circuits: crate::model::CircuitsConfig::default(),
             framework: FrameworkConfig {
                 kind: String::new(),
-                version: String::new(),
-                idl: FrameworkIdlConfig {
-                    spec: String::new(),
-                    path: String::new(),
-                },
             },
             build: crate::model::BuildConfig::default(),
             localnet: LocalnetConfig {
@@ -1204,7 +1135,7 @@ mod tests {
     #[test]
     fn cleanup_preserves_wallet_by_default() {
         let temp = tempdir().unwrap();
-        let (project, lez) = make_test_project(&temp);
+        let (project, _lez) = make_test_project(&temp);
 
         let wallet_dir = project.root.join(&project.config.wallet_home_dir);
         let marker = wallet_dir.join("keys.json");
@@ -1213,12 +1144,12 @@ mod tests {
         fs::write(&wallet_state, "default_address=Public/demo\n").unwrap();
         let state_path = project.root.join(".scaffold/state/localnet.state");
         fs::write(&state_path, "sequencer_pid=123\n").unwrap();
-        let rocksdb = lez.join("rocksdb");
-        fs::create_dir_all(&rocksdb).unwrap();
+        let home = super::sequencer_home(&project);
+        fs::create_dir_all(home.join("db")).unwrap();
 
-        reset_cleanup(&project, &lez, &state_path, false).unwrap();
+        reset_cleanup(&project, &state_path, false).unwrap();
 
-        assert!(!rocksdb.exists(), "rocksdb should be deleted");
+        assert!(!home.exists(), "the sequencer home should be deleted");
         assert!(!state_path.exists(), "localnet state should be deleted");
         assert!(
             marker.exists(),
@@ -1233,7 +1164,7 @@ mod tests {
     #[test]
     fn cleanup_deletes_wallet_when_reset_wallet_true() {
         let temp = tempdir().unwrap();
-        let (project, lez) = make_test_project(&temp);
+        let (project, _lez) = make_test_project(&temp);
 
         let wallet_dir = project.root.join(&project.config.wallet_home_dir);
         fs::write(wallet_dir.join("keys.json"), "{}").unwrap();
@@ -1241,7 +1172,7 @@ mod tests {
         fs::write(&wallet_state, "default_address=Public/demo\n").unwrap();
         let state_path = project.root.join(".scaffold/state/localnet.state");
 
-        reset_cleanup(&project, &lez, &state_path, true).unwrap();
+        reset_cleanup(&project, &state_path, true).unwrap();
 
         assert!(
             !wallet_dir.exists(),
@@ -1256,14 +1187,14 @@ mod tests {
     #[test]
     fn cleanup_is_idempotent_when_nothing_exists() {
         let temp = tempdir().unwrap();
-        let (project, lez) = make_test_project(&temp);
+        let (project, _lez) = make_test_project(&temp);
 
         let wallet_dir = project.root.join(&project.config.wallet_home_dir);
         fs::remove_dir_all(&wallet_dir).unwrap();
         let state_path = project.root.join(".scaffold/state/localnet.state");
 
-        // No rocksdb, no wallet, no state file — cleanup should succeed silently.
-        reset_cleanup(&project, &lez, &state_path, true).unwrap();
+        // No sequencer home, no wallet, no state file — cleanup should succeed silently.
+        reset_cleanup(&project, &state_path, true).unwrap();
     }
 
     #[test]
@@ -1279,119 +1210,6 @@ mod tests {
         let err = wait_for_port_free(&addr, Duration::from_millis(300));
         drop(listener);
         assert!(err.is_err(), "expected timeout while listener was open");
-    }
-
-    /// Regression test for #114. `prepare_sequencer_config` must write the
-    /// patched copy under `dest_dir` (project-owned state) and leave the
-    /// vendored LEZ checkout byte-identical — otherwise `git_clean(lez)`
-    /// reports dirty and the `AutoRecloneIfClean` safety net in
-    /// `reconcile_repo_source` is silently disabled for cache repos.
-    #[test]
-    fn prepare_sequencer_config_does_not_dirty_vendored_lez_repo() {
-        let temp = tempdir().unwrap();
-        let lez = temp.path().join("lez");
-        let state_dir = temp.path().join(".scaffold/state");
-
-        // Build a real git repo under `lez` with the sequencer config committed
-        // at its real relative path, so `git status --porcelain` is initially
-        // empty and we can see any write-back to that file as a dirty diff.
-        let config_path = lez.join(SEQUENCER_CONFIG_REL_PATH);
-        fs::create_dir_all(config_path.parent().unwrap()).unwrap();
-        fs::write(&config_path, "{\n  \"port\": 3040\n}\n").unwrap();
-
-        let git_init = Command::new("git")
-            .args(["init", "--quiet", "--initial-branch=main"])
-            .current_dir(&lez)
-            .status()
-            .unwrap();
-        assert!(git_init.success(), "git init failed");
-        // Local identity so `git commit` doesn't require system-level config.
-        // Disable GPG signing locally so an environment with `commit.gpgsign
-        // = true` + an unavailable signing key (sandboxed CI containers,
-        // etc.) doesn't block the commit and mask this regression test.
-        for (k, v) in [
-            ("user.email", "t@example.com"),
-            ("user.name", "test"),
-            ("commit.gpgsign", "false"),
-            ("tag.gpgsign", "false"),
-        ] {
-            Command::new("git")
-                .args(["config", k, v])
-                .current_dir(&lez)
-                .status()
-                .unwrap();
-        }
-        Command::new("git")
-            .args(["add", "."])
-            .current_dir(&lez)
-            .status()
-            .unwrap();
-        let commit = Command::new("git")
-            .args(["commit", "--quiet", "-m", "seed"])
-            .current_dir(&lez)
-            .status()
-            .unwrap();
-        assert!(commit.success(), "git commit failed");
-
-        assert!(
-            git_clean(&lez).unwrap(),
-            "test precondition: seeded lez tree should be clean"
-        );
-
-        let dest = prepare_sequencer_config(&lez, &state_dir, 4040).unwrap();
-
-        assert_eq!(
-            dest,
-            state_dir.join("sequencer_config.json"),
-            "patched config must land under the project state dir, not the lez repo"
-        );
-
-        let dest_json: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&dest).unwrap()).unwrap();
-        assert_eq!(dest_json["port"], serde_json::json!(4040));
-        assert_eq!(
-            dest_json["max_block_size"],
-            serde_json::json!("8 MiB"),
-            "patched copy should carry the widened max_block_size override"
-        );
-
-        let src_after: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
-        assert_eq!(
-            src_after["port"],
-            serde_json::json!(3040),
-            "vendored sequencer_config.json must be left untouched"
-        );
-        assert!(
-            src_after.get("max_block_size").is_none(),
-            "vendored sequencer_config.json must be left untouched (no max_block_size injected)"
-        );
-
-        assert!(
-            git_clean(&lez).unwrap(),
-            "lez tree must remain clean after prepare_sequencer_config"
-        );
-    }
-
-    #[test]
-    fn prepare_sequencer_config_accepts_nested_lez_layout() {
-        let temp = tempdir().unwrap();
-        let lez = temp.path().join("lez");
-        let state_dir = temp.path().join(".scaffold/state");
-
-        // Newer LEZ pins moved the repository payload under a `lez/` prefix.
-        // `localnet start` must find that config instead of only probing the
-        // pre-reorg flat path.
-        let config_path = lez.join("lez/sequencer/service/configs/debug/sequencer_config.json");
-        fs::create_dir_all(config_path.parent().unwrap()).unwrap();
-        fs::write(&config_path, "{\n  \"port\": 3040\n}\n").unwrap();
-
-        let dest = prepare_sequencer_config(&lez, &state_dir, 4050).unwrap();
-        let doc: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&dest).unwrap()).unwrap();
-
-        assert_eq!(doc["port"], serde_json::json!(4050));
-        assert_eq!(doc["max_block_size"], serde_json::json!("8 MiB"));
     }
 
     #[test]

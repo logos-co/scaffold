@@ -1,0 +1,10 @@
+# Written by logos-scaffold.
+#
+# Host-side C compiles (build scripts, proc-macros) use the system compiler,
+# also inside risc0 guest builds, where risc0-build exports `CC` for the
+# riscv guest toolchain. `lgs build` sets the same two values, so a plain
+# `cargo build` / `cargo run` and `lgs build` share one set of build artifacts
+# instead of rebuilding every C-backed dependency each time you switch.
+[env]
+HOST_CC = "cc"
+HOST_CXX = "c++"

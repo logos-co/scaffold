@@ -27,8 +27,8 @@ Three elements, nothing else.
 
    ```
    $ lgs run
-   [3/5] Ensuring localnet...
-   [5/5] Deploying programs...
+   [2/4] Ensuring localnet...
+   [4/4] Deploying programs...
    Sequencer: http://127.0.0.1:3040
    ```
 
@@ -42,7 +42,7 @@ Three elements, nothing else.
 - Dark background, light text. Most unfurl surfaces are dark, and a light card
   glares.
 - One accent color, used once. Suggested: the `Sequencer:` line or the
-  `[5/5]` step marker, so the eye lands on the payoff.
+  `[4/4]` step marker, so the eye lands on the payoff.
 - No stock imagery, no gradients behind text, no logo soup. The terminal
   fragment is the visual.
 - Leave the bottom-right corner clear. Some clients overlay a domain label

@@ -6,16 +6,16 @@ use anyhow::bail;
 use super::wallet_support::{set_wallet_home_env, wallet_password};
 use crate::commands::wallet_support::{
     probe_sequencer_reachable, sequencer_host_is_loopback, sequencer_port,
-    wallet_config_sequencer_addr, WALLET_CONFIG_PRIMARY,
+    wallet_config_sequencer_addr,
 };
 use crate::constants::{
     DEFAULT_LEZ, DEFAULT_SPEL, FRAMEWORK_KIND_SPEL, SEQUENCER_BIN_REL_PATH, SPEL_BIN_REL_PATH,
     WALLET_BIN_REL_PATH,
 };
 use crate::doctor_checks::{
-    check_binary, check_cargo_risczero, check_container_runtime, check_guest_build,
-    check_logos_blockchain_circuits, check_path, check_pcsc_library, check_port_warn, check_repo,
-    check_standalone_support, one_line, print_rows, relax_container_runtime_for_local_guests,
+    check_binary, check_cargo_risczero, check_container_runtime, check_guest_build, check_path,
+    check_pcsc_library, check_port_warn, check_repo, check_standalone_support, one_line,
+    print_rows, relax_container_runtime_for_local_guests,
 };
 use crate::model::{CheckRow, CheckStatus, DoctorReport, DoctorSummary, Project};
 use crate::process::{pid_running, port_open, run_capture, run_with_stdin, set_command_echo};
@@ -25,10 +25,7 @@ use crate::DynResult;
 
 const STEP_SETUP: &str = "logos-scaffold setup";
 const STEP_LOCALNET_START: &str = "logos-scaffold localnet start";
-// Both wallet home names in one export: older wallet binaries read NSSA_*,
-// LEZ v0.2.0 reads LEE_* (see `WALLET_HOME_ENV_VARS`).
-const STEP_EXPORT_WALLET_HOME: &str =
-    "export NSSA_WALLET_HOME_DIR=$(pwd)/.scaffold/wallet LEE_WALLET_HOME_DIR=$(pwd)/.scaffold/wallet";
+const STEP_EXPORT_WALLET_HOME: &str = "export LEE_WALLET_HOME_DIR=$(pwd)/.scaffold/wallet";
 const STEP_DOCTOR: &str = "logos-scaffold doctor";
 
 pub(crate) fn cmd_doctor(as_json: bool) -> DynResult<()> {
@@ -109,10 +106,6 @@ pub(crate) fn build_doctor_report(project: &Project) -> DynResult<DoctorReport> 
     if project.config.framework.kind != FRAMEWORK_KIND_SPEL {
         rows.push(check_guest_build(&project.config.build, docker_probe));
     }
-    rows.push(check_logos_blockchain_circuits(
-        &project.root,
-        &project.config.circuits,
-    ));
 
     rows.push(check_repo("lez", &lez, &project.config.lez.pin));
 
@@ -141,6 +134,7 @@ pub(crate) fn build_doctor_report(project: &Project) -> DynResult<DoctorReport> 
     });
 
     rows.push(check_standalone_support(&lez));
+    rows.push(project_code_lez_row(project));
 
     rows.push(check_repo("spel", &spel, &project.config.spel.pin));
 
@@ -273,7 +267,7 @@ pub(crate) fn build_doctor_report(project: &Project) -> DynResult<DoctorReport> 
         });
     }
 
-    let wallet_cfg = wallet_home.join(WALLET_CONFIG_PRIMARY);
+    let wallet_cfg = wallet_home.join(crate::lez::WALLET_CONFIG_FILE);
     if wallet_cfg.exists() {
         let cfg_text = fs::read_to_string(&wallet_cfg)?;
         rows.push(wallet_network_row(&cfg_text, localnet_port));
@@ -320,7 +314,7 @@ pub(crate) fn build_doctor_report(project: &Project) -> DynResult<DoctorReport> 
                 name: "wallet usability".to_string(),
                 detail: format!("wallet cannot reach its configured sequencer at {addr}"),
                 remediation: Some(format!(
-                    "Run `logos-scaffold localnet start` if {addr} is this project's localnet, or point sequencers[0].sequencer_addr in .scaffold/wallet/wallet_config.json at it, then `logos-scaffold doctor`"
+                    "Run `logos-scaffold localnet start` if {addr} is this project's localnet, or point sequencer.sequencer_addr in .scaffold/wallet/wallet_config.json at it, then `logos-scaffold doctor`"
                 )),
             });
         } else {
@@ -573,7 +567,7 @@ fn derive_next_steps(rows: &[CheckRow]) -> Vec<String> {
             mapped = true;
         }
         if remediation.contains(STEP_EXPORT_WALLET_HOME)
-            || remediation.contains("NSSA_WALLET_HOME_DIR")
+            || remediation.contains("LEE_WALLET_HOME_DIR")
         {
             include_wallet_home = true;
             mapped = true;
@@ -602,12 +596,43 @@ fn derive_next_steps(rows: &[CheckRow]) -> Vec<String> {
     out
 }
 
+/// Whether the project's own code builds against the pinned LEZ. A client or
+/// guest on another LEZ builds fine and is refused at runtime, so the usual
+/// way to get here, `init` moving an old project onto a new stack, is caught
+/// before the first confusing deploy.
+fn project_code_lez_row(project: &crate::model::Project) -> CheckRow {
+    let pin = &project.config.lez.pin;
+    let pin_tag = (pin.as_str() == DEFAULT_LEZ.sha).then_some(DEFAULT_LEZ.tag);
+    let stale = crate::lez::stale_lez_dependencies(&project.root, pin, pin_tag);
+    let name = "project code targets the LEZ pin".to_string();
+    if stale.is_empty() {
+        return CheckRow {
+            status: CheckStatus::Pass,
+            name,
+            detail: "every LEZ git dependency is at the pin (or there are none)".to_string(),
+            remediation: None,
+        };
+    }
+    CheckRow {
+        status: CheckStatus::Warn,
+        name,
+        detail: format!(
+            "on another LEZ: {}",
+            crate::lez::describe_stale_lez_dependencies(&stale)
+        ),
+        remediation: Some(format!(
+            "Port the code to LEZ {tag} and set those dependencies to rev = \"{pin}\" \
+             (LEZ's examples/program_deployment at that tag is the reference), or start a \
+             fresh project with `logos-scaffold new` and move your programs into it",
+            tag = pin_tag.unwrap_or("at the pin"),
+        )),
+    }
+}
+
 /// Doctor's "wallet network config" row. Judges the address the wallet will
-/// actually use (`wallet_config_sequencer_addr`, which follows the LEZ v0.2.4
-/// `sequencers[]` shape) rather than substring-matching the file, so a flat
-/// `sequencer_addr` added next to a `sequencers` list the v0.2.4 wallet reads
-/// cannot produce a false PASS. The remediation names the key that the
-/// config's own shape uses.
+/// actually use (`wallet_config_sequencer_addr`: `sequencer.sequencer_addr`)
+/// rather than substring-matching the file, so a stray key elsewhere in the
+/// config cannot produce a false PASS.
 fn wallet_network_row(cfg_text: &str, localnet_port: u16) -> CheckRow {
     let name = "wallet network config".to_string();
     let local_url = format!("http://127.0.0.1:{localnet_port}");
@@ -620,7 +645,7 @@ fn wallet_network_row(cfg_text: &str, localnet_port: u16) -> CheckRow {
             // it never repairs an existing corrupt one.
             remediation: Some(
                 "Fix the JSON by hand, or delete .scaffold/wallet/wallet_config.json and run \
-                 `logos-scaffold setup` to recreate it from the pinned LEZ"
+                 `logos-scaffold setup` to recreate it"
                     .to_string(),
             ),
         };
@@ -640,14 +665,7 @@ fn wallet_network_row(cfg_text: &str, localnet_port: u16) -> CheckRow {
             remediation: None,
         };
     }
-    let key = if cfg
-        .get("sequencers")
-        .is_some_and(serde_json::Value::is_array)
-    {
-        "sequencers[0].sequencer_addr"
-    } else {
-        "sequencer_addr"
-    };
+    let key = "sequencer.sequencer_addr";
     let detail = match addr {
         Some(addr) => format!("wallet points to {addr}, not the local sequencer"),
         None => "wallet config names no sequencer address".to_string(),
@@ -667,16 +685,14 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
-    /// LEZ v0.2.4 nests the address; the remediation must name the nested key,
-    /// or a user following it adds a flat key the wallet never reads.
     #[test]
-    fn wallet_network_row_names_nested_key_for_v024_config() {
-        let cfg = r#"{"sequencers":[{"sequencer_addr":"http://10.255.255.1:3040"}]}"#;
+    fn wallet_network_row_names_the_key_to_fix() {
+        let cfg = r#"{"sequencer":{"sequencer_addr":"http://10.255.255.1:3040"}}"#;
         let row = wallet_network_row(cfg, 3040);
         assert!(matches!(row.status, CheckStatus::Warn));
         assert_eq!(
             row.remediation.as_deref(),
-            Some("Set sequencers[0].sequencer_addr in .scaffold/wallet/wallet_config.json to http://127.0.0.1:3040")
+            Some("Set sequencer.sequencer_addr in .scaffold/wallet/wallet_config.json to http://127.0.0.1:3040")
         );
         assert!(
             row.detail.contains("http://10.255.255.1:3040"),
@@ -685,28 +701,11 @@ mod tests {
         );
     }
 
-    /// A flat key added next to a non-local `sequencers` list is ignored by
-    /// the v0.2.4 wallet, so it must not turn the row into a PASS.
     #[test]
-    fn wallet_network_row_ignores_flat_key_shadowed_by_nested_list() {
-        let cfg = r#"{"sequencer_addr":"http://127.0.0.1:3040",
-                      "sequencers":[{"sequencer_addr":"http://10.255.255.1:3040"}]}"#;
+    fn wallet_network_row_passes_for_a_local_config() {
+        let cfg = r#"{"sequencer":{"sequencer_addr":"http://localhost:4100"}}"#;
         assert!(matches!(
-            wallet_network_row(cfg, 3040).status,
-            CheckStatus::Warn
-        ));
-    }
-
-    #[test]
-    fn wallet_network_row_passes_for_local_nested_and_flat_configs() {
-        let nested = r#"{"sequencers":[{"sequencer_addr":"http://127.0.0.1:4100"}]}"#;
-        assert!(matches!(
-            wallet_network_row(nested, 4100).status,
-            CheckStatus::Pass
-        ));
-        let flat = r#"{"sequencer_addr":"http://localhost:4100"}"#;
-        assert!(matches!(
-            wallet_network_row(flat, 4100).status,
+            wallet_network_row(cfg, 4100).status,
             CheckStatus::Pass
         ));
     }
@@ -714,12 +713,12 @@ mod tests {
     /// A port that merely starts with `[localnet] port` is not the localnet.
     #[test]
     fn wallet_network_row_matches_the_port_exactly() {
-        let cfg = r#"{"sequencers":[{"sequencer_addr":"http://127.0.0.1:30400"}]}"#;
+        let cfg = r#"{"sequencer":{"sequencer_addr":"http://127.0.0.1:30400"}}"#;
         assert!(matches!(
             wallet_network_row(cfg, 3040).status,
             CheckStatus::Warn
         ));
-        let cfg = r#"{"sequencers":[{"sequencer_addr":"http://127.0.0.1:3040/"}]}"#;
+        let cfg = r#"{"sequencer":{"sequencer_addr":"http://127.0.0.1:3040/"}}"#;
         assert!(matches!(
             wallet_network_row(cfg, 3040).status,
             CheckStatus::Pass
@@ -730,23 +729,13 @@ mod tests {
     /// must say to delete it first.
     #[test]
     fn wallet_network_row_parse_failure_says_to_delete_before_setup() {
-        let row = wallet_network_row(r#"{ "sequencers": [ "#, 3040);
+        let row = wallet_network_row(r#"{ "sequencer": { "#, 3040);
         assert!(matches!(row.status, CheckStatus::Warn));
         let remediation = row.remediation.expect("remediation");
         assert!(remediation.contains("delete"), "{remediation}");
         assert!(
             remediation.contains("logos-scaffold setup"),
             "{remediation}"
-        );
-    }
-
-    #[test]
-    fn wallet_network_row_names_flat_key_for_legacy_config() {
-        let row = wallet_network_row(r#"{"sequencer_addr":"http://10.0.0.1:3040"}"#, 3040);
-        assert!(matches!(row.status, CheckStatus::Warn));
-        assert_eq!(
-            row.remediation.as_deref(),
-            Some("Set sequencer_addr in .scaffold/wallet/wallet_config.json to http://127.0.0.1:3040")
         );
     }
 

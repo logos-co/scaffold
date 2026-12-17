@@ -7,30 +7,30 @@
 //! mandatory clock transaction) and read the clock accounts at a stable
 //! boundary.
 //!
-//! Wire facts this module is built on (pinned LEZ sequencer):
+//! Wire facts this module is built on (pinned LEZ v0.4 sequencer):
 //!
 //! - A block is borsh: header (`block_id: u64`, two 32-byte hashes,
-//!   `timestamp: u64`, 64-byte signature — 144 bytes total), then
-//!   `Vec<NSSATransaction>` (u32 count + transactions), then a 1-byte
-//!   bedrock status and a 32-byte parent id.
-//! - `NSSATransaction` is a borsh enum: tag 0 = `Public`, 1 =
-//!   `PrivacyPreserving`, 2 = `ProgramDeployment`. The `Public` and
-//!   `ProgramDeployment` variants have fully fixed-shape layouts
-//!   (length-prefixed vectors of fixed-size elements), so their byte spans
-//!   — and therefore their hashes (`sha256` of the variant bytes) — can be
-//!   recovered without the upstream types. `PrivacyPreserving` transactions
-//!   carry nested proof structures; the walker stops there and reports the
-//!   block as partially parsed rather than guessing.
-//! - Every post-genesis block carries the mandatory sequencer clock
-//!   transaction plus any user transactions. The genesis block is block 1
-//!   with timestamp 0. Up to LEZ v0.2.3 it holds **zero** transactions; from
-//!   v0.2.4 it holds the genesis setup transactions (token config, one supply
-//!   transaction per `genesis` action) and a final `clock(0)` tick, none of
-//!   which are user transactions. The clock transaction is a `Public` transaction
-//!   whose account set is exactly the three `/LEZ/ClockProgramAccount/…`
-//!   accounts.
-//! - Each clock account's `data` is borsh `ClockAccountData { block_id:
-//!   u64, timestamp: u64 }`.
+//!   `timestamp: u64` — 80 bytes), then the body: `Vec<LeeTransaction>` (u32
+//!   count + transactions) and `Vec<TransactionReceipt>` (one per user
+//!   transaction), then a 1-byte bedrock status.
+//! - `LeeTransaction` is a borsh enum: tag 0 = `Public`, 1 =
+//!   `PrivacyPreserving`. A `Public` transaction is a message — the public
+//!   context (actor → authority map, authorized accounts, promotions, private
+//!   signers), the root call (`to` actor, message bytes), nonces, an optional
+//!   64-byte fee declaration and the admission evidence — then a witness set
+//!   of `(auth_data, next key state)` entries. Every element has a fixed or
+//!   length-prefixed shape, so the transaction's span — and so its hash
+//!   (`sha256` of the variant bytes) — can be recovered without the upstream
+//!   types. `PrivacyPreserving` transactions carry nested proof structures;
+//!   the walker stops there and reports the block as partially parsed.
+//! - Every block ends with two fee-exempt system transactions: the fee
+//!   distribution and the clock tick (a call to the clock program's account,
+//!   `/LEZ/ClockProgramAccount/0000000`). Wallet-submitted transactions
+//!   always declare a fee, which is how user transactions are told apart.
+//!   The genesis block (id 1, timestamp 0) carries the chain's setup
+//!   transactions instead.
+//! - The clock state is `ClockAccountData { block_id: u64, timestamp: u64 }`
+//!   (borsh), held by the clock program's account.
 
 use std::time::{Duration, Instant};
 
@@ -41,17 +41,12 @@ use serde_json::{json, Value};
 use super::client::{parse_block_prefix, BlockContext, RpcError, TestNodeClient};
 use super::GENESIS_BLOCK_ID;
 
-/// Borsh size of the block header (`u64` + 32 + 32 + `u64` + 64-byte
-/// signature).
-const BLOCK_HEADER_LEN: usize = 8 + 32 + 32 + 8 + 64;
+/// Borsh size of the block header (`u64` + 32 + 32 + `u64`).
+const BLOCK_HEADER_LEN: usize = 8 + 32 + 32 + 8;
 
-/// The three clock program account ids (raw 32-byte values; base58 on the
-/// RPC wire).
-pub const CLOCK_ACCOUNT_RAW_IDS: [&[u8; 32]; 3] = [
-    b"/LEZ/ClockProgramAccount/0000001",
-    b"/LEZ/ClockProgramAccount/0000010",
-    b"/LEZ/ClockProgramAccount/0000050",
-];
+/// The clock program's account id (raw 32-byte value; base58 on the RPC
+/// wire). Its actor state holds the clock.
+pub const CLOCK_ACCOUNT_RAW_IDS: [&[u8; 32]; 1] = [CLOCK_PROGRAM_ACCOUNT_RAW_ID];
 
 /// Base58 account ids of the clock accounts, as used by `getAccount`.
 pub fn clock_account_ids() -> Vec<String> {
@@ -67,7 +62,6 @@ pub fn clock_account_ids() -> Vec<String> {
 pub enum TxKind {
     Public,
     PrivacyPreserving,
-    ProgramDeployment,
 }
 
 /// One parsed transaction inside a block.
@@ -77,9 +71,12 @@ pub struct TxSummary {
     /// the sequencer returns from `sendTransaction`.
     pub hash: String,
     pub kind: TxKind,
-    /// `true` when this is the sequencer's mandatory clock transaction
-    /// (a `Public` transaction over exactly the three clock accounts).
+    /// `true` when this is the sequencer's clock tick (a call to the clock
+    /// program's account).
     pub is_clock: bool,
+    /// `true` when the transaction declares a fee: a user transaction, as
+    /// opposed to the fee-exempt system and genesis ones.
+    pub is_user: bool,
 }
 
 /// Observable facts about one block.
@@ -312,34 +309,42 @@ impl TestNodeClient {
 }
 
 fn parse_clock_account(account_id: &str, value: &Value) -> Result<ClockAccount, String> {
-    let balance = read_u128(value.get("balance")).ok_or("missing numeric `balance`")?;
+    if value.is_null() {
+        return Ok(ClockAccount {
+            account_id: account_id.to_string(),
+            balance: 0,
+            nonce: 0,
+            block_id: None,
+            timestamp: None,
+        });
+    }
     let nonce = read_u128(value.get("nonce")).ok_or("missing numeric `nonce`")?;
-    let data: Vec<u8> = value
+    // The clock state is the account's one 16-byte actor state:
+    // ClockAccountData { block_id: u64, timestamp: u64 } — borsh.
+    let state: Option<Vec<u8>> = value
         .get("data")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .map(|item| item.as_u64().map(|byte| byte as u8))
-                .collect::<Option<Vec<u8>>>()
-        })
-        .unwrap_or(Some(Vec::new()))
-        .ok_or("`data` is not a byte array")?;
-
-    // ClockAccountData { block_id: u64, timestamp: u64 } — borsh, 16 bytes.
-    // An unticked clock account has empty data.
-    let (block_id, timestamp) = if data.len() >= 16 {
-        (
+        .and_then(|data| data.get("actor_states"))
+        .and_then(Value::as_object)
+        .and_then(|states| {
+            states.values().find_map(|bytes| {
+                let bytes: Vec<u8> = bytes
+                    .as_array()?
+                    .iter()
+                    .map(|item| item.as_u64().and_then(|b| u8::try_from(b).ok()))
+                    .collect::<Option<_>>()?;
+                (bytes.len() == 16).then_some(bytes)
+            })
+        });
+    let (block_id, timestamp) = match state {
+        Some(data) => (
             Some(u64::from_le_bytes(data[0..8].try_into().unwrap())),
             Some(u64::from_le_bytes(data[8..16].try_into().unwrap())),
-        )
-    } else {
-        (None, None)
+        ),
+        None => (None, None),
     };
-
     Ok(ClockAccount {
         account_id: account_id.to_string(),
-        balance,
+        balance: 0,
         nonce,
         block_id,
         timestamp,
@@ -386,11 +391,14 @@ pub(crate) fn parse_block_info(block_bytes: &[u8]) -> Result<BlockInfo, String> 
         }
     }
 
-    let is_genesis = transaction_count == 0 || (block_id == GENESIS_BLOCK_ID && timestamp == 0);
-    // v0.2.4's genesis ends in clock(0), but that initialises the clock
-    // accounts; it is not a tick a replay should apply.
+    let is_genesis = block_id == GENESIS_BLOCK_ID && timestamp == 0;
+    // Genesis initialises the clock; it is not a tick a replay should apply.
     let has_clock_transaction = !is_genesis;
-    let has_user_transactions = !is_genesis && transaction_count >= 2;
+    // Every other block ends with the fee and clock system transactions, so
+    // anything beyond those two is a user transaction — which is also what
+    // the parsed fee declarations say when the walk got that far.
+    let has_user_transactions =
+        !is_genesis && (transactions.iter().any(|tx| tx.is_user) || transaction_count > 2);
 
     Ok(BlockInfo {
         block_id,
@@ -404,7 +412,16 @@ pub(crate) fn parse_block_info(block_bytes: &[u8]) -> Result<BlockInfo, String> 
     })
 }
 
-/// Parse one `NSSATransaction` starting at `offset`. Returns the summary and
+/// Account id of the clock program (raw bytes; base58 on the RPC wire).
+pub const CLOCK_PROGRAM_ACCOUNT_RAW_ID: &[u8; 32] = b"/LEZ/ClockProgramAccount/0000000";
+
+/// Borsh sizes of the fixed-shape elements a public transaction carries.
+const ACCOUNT_ID_LEN: usize = 32;
+const ACTOR_LEN: usize = 2 * ACCOUNT_ID_LEN;
+const KEY_STATE_LEN: usize = 1 + 32;
+const FEE_DECLARATION_LEN: usize = ACCOUNT_ID_LEN + 8 + 8 + 16;
+
+/// Parse one `LeeTransaction` starting at `offset`. Returns the summary and
 /// the offset right after the transaction, or `None` for a
 /// privacy-preserving transaction (unparsed by design).
 fn parse_transaction_span(
@@ -417,57 +434,65 @@ fn parse_transaction_span(
     let body_start = offset + 1;
 
     match tag {
-        // Public: program_id [u32;8], Vec<AccountId{32}>, Vec<Nonce{16}>,
-        // Vec<u32> instruction data, Vec<(Signature{64}, PublicKey{32})>.
         0 => {
             let mut cursor = body_start;
-            cursor = skip_fixed(bytes, cursor, 32, "program_id")?;
-            let (account_ids_start, account_count) =
-                (cursor + 4, read_vec_len(bytes, cursor, "account_ids")?);
-            cursor = skip_vec(bytes, cursor, 32, "account_ids")?;
-            cursor = skip_vec(bytes, cursor, 16, "nonces")?;
-            cursor = skip_vec(bytes, cursor, 4, "instruction_data")?;
-            cursor = skip_vec(bytes, cursor, 96, "witness_set")?;
+            // Public context.
+            cursor = skip_vec(bytes, cursor, ACTOR_LEN + 1, "actors")?;
+            cursor = skip_vec(bytes, cursor, ACCOUNT_ID_LEN, "authorized_accounts")?;
+            cursor = skip_vec(bytes, cursor, 8, "promotions")?;
+            cursor = skip_vec(bytes, cursor, ACTOR_LEN, "private_signers")?;
+            // Root call: `to` actor, then the message bytes.
+            let to_account = bytes
+                .get(cursor..cursor + ACCOUNT_ID_LEN)
+                .ok_or("payload too short for the root call")?;
+            let is_clock = to_account == CLOCK_PROGRAM_ACCOUNT_RAW_ID;
+            cursor = skip_fixed(bytes, cursor, ACTOR_LEN, "root.to")?;
+            cursor = skip_vec(bytes, cursor, 1, "root.message")?;
+            // Nonces: map of account id → u128.
+            cursor = skip_vec(bytes, cursor, ACCOUNT_ID_LEN + 16, "nonces")?;
+            // Fee declaration: Option<FeeDeclaration>.
+            let has_fee = match bytes.get(cursor) {
+                Some(0) => false,
+                Some(1) => true,
+                Some(other) => return Err(format!("invalid fee option tag {other}")),
+                None => return Err("payload too short for the fee".to_string()),
+            };
+            cursor += 1;
+            if has_fee {
+                cursor = skip_fixed(bytes, cursor, FEE_DECLARATION_LEN, "fee")?;
+            }
+            // Admission evidence: Vec<enum { Key(33), Pda { 32, 32 } }>.
+            let evidence = read_vec_len(bytes, cursor, "admission_evidence")?;
+            cursor += 4;
+            for _ in 0..evidence {
+                cursor = match bytes.get(cursor) {
+                    Some(0) => skip_fixed(bytes, cursor + 1, KEY_STATE_LEN, "evidence key")?,
+                    Some(1) => skip_fixed(bytes, cursor + 1, 2 * 32, "evidence pda")?,
+                    Some(other) => return Err(format!("invalid evidence tag {other}")),
+                    None => return Err("payload too short for evidence".to_string()),
+                };
+            }
+            // Witness set: Vec<(auth_data: Vec<u8>, next: key state)>.
+            let witnesses = read_vec_len(bytes, cursor, "witness_set")?;
+            cursor += 4;
+            for _ in 0..witnesses {
+                cursor = skip_vec(bytes, cursor, 1, "auth_data")?;
+                cursor = skip_fixed(bytes, cursor, KEY_STATE_LEN, "next key state")?;
+            }
 
-            let is_clock = is_clock_account_set(bytes, account_ids_start, account_count);
             Ok(Some((
                 TxSummary {
                     hash: sha256_hex(&bytes[body_start..cursor]),
                     kind: TxKind::Public,
                     is_clock,
+                    is_user: has_fee,
                 },
                 cursor,
             )))
         }
         1 => Ok(None),
-        // ProgramDeployment: Vec<u8> bytecode.
-        2 => {
-            let cursor = skip_vec(bytes, body_start, 1, "bytecode")?;
-            Ok(Some((
-                TxSummary {
-                    hash: sha256_hex(&bytes[body_start..cursor]),
-                    kind: TxKind::ProgramDeployment,
-                    is_clock: false,
-                },
-                cursor,
-            )))
-        }
         other => Err(format!("unknown transaction tag {other}")),
     }
-}
-
-/// `true` when the account id vector is exactly the three clock accounts in
-/// canonical order — the shape of the sequencer's clock transaction.
-fn is_clock_account_set(bytes: &[u8], start: usize, count: u32) -> bool {
-    if count != 3 {
-        return false;
-    }
-    CLOCK_ACCOUNT_RAW_IDS.iter().enumerate().all(|(i, raw)| {
-        bytes
-            .get(start + i * 32..start + (i + 1) * 32)
-            .map(|span| span == *raw)
-            .unwrap_or(false)
-    })
 }
 
 fn read_vec_len(bytes: &[u8], offset: usize, field: &str) -> Result<u32, String> {
@@ -507,36 +532,98 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// Real blocks from a LEZ v0.4.1 standalone sequencer (`getBlock`):
+    /// the genesis block and an empty post-genesis one. The walker must get
+    /// through every transaction in both, or the layout drifted.
+    fn real_block(b64: &str) -> Vec<u8> {
+        base64::engine::general_purpose::STANDARD
+            .decode(b64.trim())
+            .unwrap()
+    }
+
+    #[test]
+    fn walks_real_lez_v0_4_1_blocks() {
+        let genesis =
+            parse_block_info(&real_block(include_str!("fixtures/lez-v0.4.1-block-1.b64"))).unwrap();
+        assert!(genesis.is_genesis);
+        assert!(genesis.fully_parsed, "{genesis:?}");
+        assert_eq!(
+            genesis.transactions.len(),
+            genesis.transaction_count as usize
+        );
+        assert!(!genesis.has_user_transactions);
+
+        let empty =
+            parse_block_info(&real_block(include_str!("fixtures/lez-v0.4.1-block-5.b64"))).unwrap();
+        assert_eq!(empty.block_id, 5);
+        assert!(!empty.is_genesis);
+        assert!(empty.fully_parsed, "{empty:?}");
+        assert_eq!(
+            empty.transaction_count, 2,
+            "fee and clock system transactions"
+        );
+        assert!(empty.transactions[1].is_clock, "{empty:?}");
+        assert!(empty.transactions.iter().all(|tx| !tx.is_user));
+        assert!(empty.has_clock_transaction);
+        assert!(!empty.has_user_transactions);
+
+        // `wallet auth-transfer send` from the dev funder: one user
+        // transaction (it declares a fee) ahead of the fee and clock ones.
+        let transfer = parse_block_info(&real_block(include_str!(
+            "fixtures/lez-v0.4.1-block-user-transfer.b64"
+        )))
+        .unwrap();
+        assert!(transfer.fully_parsed, "{transfer:?}");
+        assert_eq!(transfer.transaction_count, 3);
+        assert!(transfer.transactions[0].is_user);
+        assert_eq!(
+            transfer.transactions[0].hash,
+            "2d7d17a1472bf32be8db5e3c278b354b28454393c7ab11c02bfc044ef73e6c12",
+            "the hash the wallet reported for the transfer"
+        );
+        assert!(transfer.has_user_transactions);
+    }
     use crate::testnode::test_support::FakeNode;
 
     /// Borsh-encode a synthetic Public transaction with the given account
     /// ids; returns the full enum encoding (tag + body).
-    fn fake_public_tx(account_ids: &[[u8; 32]]) -> Vec<u8> {
+    /// A public transaction in the LEZ v0.4 layout calling `to_account`,
+    /// with or without a fee declaration (user vs system transaction).
+    fn fake_public_tx(to_account: [u8; 32], fee: bool) -> Vec<u8> {
         let mut tx = vec![0_u8]; // tag: Public
-        tx.extend_from_slice(&[0x11; 32]); // program_id
-        tx.extend_from_slice(&(account_ids.len() as u32).to_le_bytes());
-        for id in account_ids {
-            tx.extend_from_slice(id);
-        }
+        tx.extend_from_slice(&1_u32.to_le_bytes()); // one actor
+        tx.extend_from_slice(&[0x33; 64]);
+        tx.push(1); // Authority::Signer
+        tx.extend_from_slice(&0_u32.to_le_bytes()); // authorized_accounts
+        tx.extend_from_slice(&0_u32.to_le_bytes()); // promotions
+        tx.extend_from_slice(&0_u32.to_le_bytes()); // private_signers
+        tx.extend_from_slice(&to_account); // root.to account
+        tx.extend_from_slice(&[0x44; 32]); // root.to program
+        tx.extend_from_slice(&3_u32.to_le_bytes()); // message bytes
+        tx.extend_from_slice(&[7, 8, 9]);
         tx.extend_from_slice(&1_u32.to_le_bytes()); // one nonce
-        tx.extend_from_slice(&[0; 16]);
-        tx.extend_from_slice(&2_u32.to_le_bytes()); // two instruction words
-        tx.extend_from_slice(&[0; 8]);
-        tx.extend_from_slice(&1_u32.to_le_bytes()); // one (sig, pk) pair
-        tx.extend_from_slice(&[0x22; 96]);
+        tx.extend_from_slice(&[0x55; 48]);
+        if fee {
+            tx.push(1);
+            tx.extend_from_slice(&[0x66; 64]);
+        } else {
+            tx.push(0);
+        }
+        tx.extend_from_slice(&2_u32.to_le_bytes()); // evidence: key, pda
+        tx.push(0);
+        tx.extend_from_slice(&[0x77; 33]);
+        tx.push(1);
+        tx.extend_from_slice(&[0x88; 64]);
+        tx.extend_from_slice(&1_u32.to_le_bytes()); // one witness entry
+        tx.extend_from_slice(&64_u32.to_le_bytes());
+        tx.extend_from_slice(&[0x99; 64]);
+        tx.extend_from_slice(&[0xAA; 33]);
         tx
     }
 
     fn fake_clock_tx() -> Vec<u8> {
-        let ids: Vec<[u8; 32]> = CLOCK_ACCOUNT_RAW_IDS.iter().map(|raw| **raw).collect();
-        fake_public_tx(&ids)
-    }
-
-    fn fake_deploy_tx(bytecode: &[u8]) -> Vec<u8> {
-        let mut tx = vec![2_u8];
-        tx.extend_from_slice(&(bytecode.len() as u32).to_le_bytes());
-        tx.extend_from_slice(bytecode);
-        tx
+        fake_public_tx(*CLOCK_PROGRAM_ACCOUNT_RAW_ID, false)
     }
 
     fn fake_block(block_id: u64, timestamp: u64, txs: &[Vec<u8>]) -> Vec<u8> {
@@ -545,92 +632,55 @@ mod tests {
         bytes.extend_from_slice(&[0xAA; 32]);
         bytes.extend_from_slice(&[0xBB; 32]);
         bytes.extend_from_slice(&timestamp.to_le_bytes());
-        bytes.extend_from_slice(&[0xCC; 64]); // signature
         bytes.extend_from_slice(&(txs.len() as u32).to_le_bytes());
         for tx in txs {
             bytes.extend_from_slice(tx);
         }
+        bytes.extend_from_slice(&0_u32.to_le_bytes()); // receipts
         bytes.push(0); // bedrock status
-        bytes.extend_from_slice(&[0; 32]); // bedrock parent id
         bytes
     }
 
     #[test]
-    fn genesis_block_is_explicit() {
-        let info = parse_block_info(&fake_block(1, 1_700_000_000_000, &[])).unwrap();
-        assert!(info.is_genesis);
-        assert!(!info.has_clock_transaction);
-        assert!(!info.has_user_transactions);
-        assert_eq!(info.transaction_count, 0);
-        assert!(info.fully_parsed);
-    }
-
-    /// LEZ v0.2.4 genesis: block 1, timestamp 0, setup transactions plus a
-    /// final clock(0) tick. None of them is a user transaction.
-    #[test]
-    fn genesis_block_with_setup_transactions() {
-        let supply_tx = fake_public_tx(&[[0x55; 32]]);
-        let info = parse_block_info(&fake_block(
-            1,
-            0,
-            &[supply_tx.clone(), supply_tx, fake_clock_tx()],
-        ))
-        .unwrap();
-        assert!(info.is_genesis);
-        assert!(!info.has_clock_transaction);
-        assert!(!info.has_user_transactions);
-        assert_eq!(info.transaction_count, 3);
-    }
-
-    #[test]
-    fn empty_post_genesis_block_reports_clock_only() {
-        let info = parse_block_info(&fake_block(5, 1_700_000_000_500, &[fake_clock_tx()])).unwrap();
-        assert!(!info.is_genesis);
-        assert!(info.has_clock_transaction);
-        assert!(!info.has_user_transactions);
-        assert_eq!(info.transactions.len(), 1);
-        assert!(info.transactions[0].is_clock);
-        assert_eq!(info.transactions[0].kind, TxKind::Public);
-        assert!(info.fully_parsed);
-    }
-
-    #[test]
-    fn user_transactions_are_distinguished_from_clock() {
-        let user_tx = fake_public_tx(&[[0x55; 32], [0x66; 32]]);
-        let deploy_tx = fake_deploy_tx(&[1, 2, 3, 4, 5]);
+    fn user_transactions_are_distinguished_from_system_ones() {
+        let user_tx = fake_public_tx([0x55; 32], true);
+        let fee_tx = fake_public_tx([0x12; 32], false);
         let info = parse_block_info(&fake_block(
             7,
             1_700_000_001_000,
-            &[fake_clock_tx(), user_tx.clone(), deploy_tx.clone()],
+            &[user_tx.clone(), fee_tx, fake_clock_tx()],
         ))
         .unwrap();
 
+        assert!(info.fully_parsed);
         assert!(info.has_user_transactions);
         assert_eq!(info.transactions.len(), 3);
-        assert!(info.transactions[0].is_clock);
-        assert!(!info.transactions[1].is_clock);
-        assert_eq!(info.transactions[2].kind, TxKind::ProgramDeployment);
-
+        assert!(info.transactions[0].is_user && !info.transactions[0].is_clock);
+        assert!(!info.transactions[1].is_user);
+        assert!(info.transactions[2].is_clock);
         // Hashes are sha256 over the variant bytes (without the enum tag).
-        assert_eq!(info.transactions[1].hash, sha256_hex(&user_tx[1..]));
-        assert_eq!(info.transactions[2].hash, sha256_hex(&deploy_tx[1..]));
+        assert_eq!(info.transactions[0].hash, sha256_hex(&user_tx[1..]));
     }
 
     #[test]
     fn privacy_preserving_tx_marks_block_partially_parsed() {
         let pp_tx = vec![1_u8, 0xDE, 0xAD]; // tag 1 + opaque bytes
-        let info =
-            parse_block_info(&fake_block(9, 1_700_000_002_000, &[fake_clock_tx(), pp_tx])).unwrap();
+        let info = parse_block_info(&fake_block(
+            9,
+            1_700_000_002_000,
+            &[pp_tx, fake_public_tx([0x12; 32], false), fake_clock_tx()],
+        ))
+        .unwrap();
         assert!(!info.fully_parsed);
-        assert_eq!(info.transaction_count, 2);
-        assert_eq!(info.transactions.len(), 1);
+        assert_eq!(info.transaction_count, 3);
+        assert!(info.transactions.is_empty());
         assert!(info.has_user_transactions);
     }
 
     #[test]
     fn clock_account_ids_are_base58_of_raw_constants() {
         let ids = clock_account_ids();
-        assert_eq!(ids.len(), 3);
+        assert_eq!(ids.len(), 1);
         for (id, raw) in ids.iter().zip(CLOCK_ACCOUNT_RAW_IDS) {
             assert_eq!(bs58::decode(id).into_vec().unwrap(), raw.to_vec());
         }
@@ -704,10 +754,8 @@ mod tests {
                 data.extend_from_slice(&11_u64.to_le_bytes());
                 data.extend_from_slice(&999_u64.to_le_bytes());
                 json!({
-                    "program_owner": [0,0,0,0,0,0,0,0],
-                    "balance": 0,
-                    "data": data,
                     "nonce": 4,
+                    "data": { "actor_states": { "7timEoFDdtDAjQdKWNB5GFAHBAtZy6j1hfu6UKvjoki2": data } },
                 })
             }
             other => panic!("unexpected method {other}"),
@@ -716,7 +764,7 @@ mod tests {
         let client = TestNodeClient::new(&node.url);
         let snapshot = client.clock_snapshot(ClockReadMode::Latest).unwrap();
         assert_eq!(snapshot.read_block_id, 12);
-        assert_eq!(snapshot.accounts.len(), 3);
+        assert_eq!(snapshot.accounts.len(), 1);
         for account in &snapshot.accounts {
             assert_eq!(account.block_id, Some(11));
             assert_eq!(account.timestamp, Some(999));

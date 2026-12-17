@@ -17,8 +17,7 @@ use crate::constants::{
     BASECAMP_PORTABLE_ATTRS, BASECAMP_PREINSTALLED_MODULES, BASECAMP_PROFILES_REL,
     BASECAMP_PROFILE_ALICE, BASECAMP_PROFILE_BOB, BASECAMP_SOURCE, BASECAMP_XDG_APP_SUBPATH_DEV,
     BASECAMP_XDG_APP_SUBPATH_PORTABLE, DEFAULT_BASECAMP_PIN, DEFAULT_BASECAMP_RELEASE,
-    DEFAULT_LGPM_PIN, LGPM_ATTR, LGPM_ATTR_PORTABLE, LGPM_SOURCE, RETIRED_BASECAMP_PIN_SETS,
-    RETIRED_DEPENDENCY_FLAKES, RETIRED_PREINSTALLED_MODULES,
+    DEFAULT_LGPM_PIN, DEFAULT_MODULE_BUILDER_RELEASE, LGPM_ATTR, LGPM_ATTR_PORTABLE, LGPM_SOURCE,
 };
 use crate::model::{
     BasecampConfig, BasecampSource, BasecampState, ModuleEntry, ModuleRole, Project, RepoBuild,
@@ -221,15 +220,6 @@ fn cmd_basecamp_setup(mut project: Project) -> DynResult<()> {
         .to_string();
     }
 
-    // Persist the rewrite before anything slow can fail, then report it: the
-    // `old -> new` lines must describe `scaffold.toml` as it is, not as it
-    // would be had the builds below succeeded. If a build then fails, the
-    // project sits on the new pins with the old binaries, which is exactly
-    // what the stale-setup guard in `install` / `launch` / `doctor` reports.
-    for line in persist_retired_pin_upgrade(&mut project, &mut basecamp_repo, &mut lgpm_repo)? {
-        println!("{line}");
-    }
-
     let (cache_root, _) = resolve_cache_root(&project)?;
     // Keyed by source as well as pin, like LEZ and spel: a fork pinned at the
     // same ref must not re-clone over another project's checkout.
@@ -385,99 +375,6 @@ fn stale_setup(project: &Project, state: &BasecampState) -> Option<(&'static str
     .or_else(|| stale("lgpm", &state.lgpm_pin, project.config.lgpm_repo.as_ref()))
 }
 
-/// Where a project stands relative to scaffold's retired default pins (see
-/// [`RETIRED_BASECAMP_PIN_SETS`]). Decided in one place so `setup` (which acts
-/// on it) and `doctor` (which reports it) cannot disagree.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RetiredPins {
-    /// Neither pin is a retired default.
-    None,
-    /// The pair is a retired default set (or one half is, and the other is
-    /// already current); `setup` moves both to the current defaults. Carries
-    /// the retired release label.
-    Upgradable(&'static str),
-    /// Basecamp is a retired default but `[repos.lgpm]` was pinned elsewhere
-    /// on purpose. Moving only basecamp would split the pair, so `setup`
-    /// leaves both alone and `doctor` says so.
-    Stuck(&'static str),
-}
-
-fn retired_pin_status(basecamp_repo: &RepoRef, lgpm_repo: &RepoRef) -> RetiredPins {
-    let retired_basecamp = (basecamp_repo.source == BASECAMP_SOURCE)
-        .then(|| {
-            RETIRED_BASECAMP_PIN_SETS
-                .iter()
-                .find(|(_, pin, _)| *pin == basecamp_repo.pin)
-        })
-        .flatten();
-    let retired_lgpm = (lgpm_repo.source == LGPM_SOURCE)
-        .then(|| {
-            RETIRED_BASECAMP_PIN_SETS
-                .iter()
-                .find(|(_, _, pin)| *pin == lgpm_repo.pin)
-        })
-        .flatten();
-    let lgpm_current = lgpm_repo.pin.is_empty() || lgpm_repo.pin == DEFAULT_LGPM_PIN;
-    let basecamp_current =
-        basecamp_repo.pin.is_empty() || basecamp_repo.pin == DEFAULT_BASECAMP_PIN;
-    match (retired_basecamp, retired_lgpm) {
-        (Some((label, _, _)), Some(_)) => RetiredPins::Upgradable(label),
-        (Some((label, _, _)), None) if lgpm_current => RetiredPins::Upgradable(label),
-        (Some((label, _, _)), None) => RetiredPins::Stuck(label),
-        (None, Some((label, _, _))) if basecamp_current => RetiredPins::Upgradable(label),
-        _ => RetiredPins::None,
-    }
-}
-
-/// Move a project off scaffold's retired default pins and return one line per
-/// change for `setup` to print. The basecamp/`lgpm` pair only ever moves
-/// together (see [`retired_pin_status`]), and a captured default companion
-/// flake from [`RETIRED_DEPENDENCY_FLAKES`] is rewritten only when basecamp
-/// ends up on the current default — the companion pins are built for it.
-/// Any value that is not exactly a retired default is left as it is.
-fn upgrade_retired_pins(
-    basecamp_repo: &mut RepoRef,
-    lgpm_repo: &mut RepoRef,
-    modules: &mut std::collections::BTreeMap<String, ModuleEntry>,
-) -> Vec<String> {
-    let mut moved = Vec::new();
-    if let RetiredPins::Upgradable(label) = retired_pin_status(basecamp_repo, lgpm_repo) {
-        for (section, repo, current) in [
-            ("repos.basecamp", &mut *basecamp_repo, DEFAULT_BASECAMP_PIN),
-            ("repos.lgpm", &mut *lgpm_repo, DEFAULT_LGPM_PIN),
-        ] {
-            if repo.pin != current {
-                moved.push(format!(
-                    "[{section}].pin: {} (basecamp {label} default, retired) -> {current} \
-                     (basecamp {DEFAULT_BASECAMP_RELEASE})",
-                    repo.pin
-                ));
-                repo.pin = current.to_string();
-            }
-        }
-    }
-    if basecamp_repo.pin != DEFAULT_BASECAMP_PIN {
-        return moved;
-    }
-    for (name, entry) in modules.iter_mut() {
-        if entry.role != ModuleRole::Dependency {
-            continue;
-        }
-        let retired = RETIRED_DEPENDENCY_FLAKES
-            .iter()
-            .any(|(n, flake)| n == name && *flake == entry.flake);
-        let current = BASECAMP_DEPENDENCIES.iter().find(|(n, _)| n == name);
-        if let (true, Some((_, current))) = (retired, current) {
-            moved.push(format!(
-                "[modules.{name}].flake: {} (retired default) -> {current}",
-                entry.flake
-            ));
-            entry.flake = (*current).to_string();
-        }
-    }
-    moved
-}
-
 /// Whether `bin` is the kind of entry point `.#<attr>` produces, so a reused
 /// build result can never hand the dev stack a portable bundle (or the
 /// reverse) — the XDG subpath and variant scaffold derive from `attr` would
@@ -490,28 +387,6 @@ fn entry_point_matches_attr(bin: &Path, attr: &str) -> bool {
         "bin-macos-app" => is_macos_bundle,
         _ => !is_appimage && !is_macos_bundle,
     }
-}
-
-/// Run [`upgrade_retired_pins`] and, if anything moved, write `scaffold.toml`
-/// *before* returning the lines that announce it. `setup` builds afterwards,
-/// and a build can fail (the basecamp flake's evaluation alone needs ~5 GB of
-/// RAM): announcing `old -> new` and then dying unsaved would leave the user
-/// believing a rewrite happened that did not.
-fn persist_retired_pin_upgrade(
-    project: &mut Project,
-    basecamp_repo: &mut RepoRef,
-    lgpm_repo: &mut RepoRef,
-) -> DynResult<Vec<String>> {
-    let moved = upgrade_retired_pins(basecamp_repo, lgpm_repo, &mut project.config.modules);
-    if moved.is_empty() {
-        return Ok(moved);
-    }
-    project.config.basecamp_repo = Some(basecamp_repo.clone());
-    project.config.lgpm_repo = Some(lgpm_repo.clone());
-    save_project_config(project)?;
-    let mut lines = vec!["updated scaffold.toml off retired default pins:".to_string()];
-    lines.extend(moved.into_iter().map(|line| format!("  {line}")));
-    Ok(lines)
 }
 
 /// A full 40-hex git commit id. Only such a pin names immutable flake inputs;
@@ -571,7 +446,7 @@ fn build_lgpm(project_root: &Path, out_dir: &Path, flake_ref: &str) -> DynResult
 }
 
 fn resolve_basecamp_binary(app_link: &Path) -> DynResult<PathBuf> {
-    // Entry points basecamp 0.3.0 ships, per `[repos.basecamp].attr`:
+    // Entry points basecamp 0.4.0 ships, per `[repos.basecamp].attr`:
     //
     //   - `#app` (dev): `bin/LogosBasecamp` is a `/bin/sh` launcher that
     //     exports `QT_PLUGIN_PATH` / `QML2_IMPORT_PATH` / `LD_LIBRARY_PATH` and
@@ -1421,11 +1296,57 @@ fn cmd_basecamp_run(project: Project, module: String, host: Option<String>) -> D
                 .arg("run")
                 .arg(&target)
                 .args(sibling_override_args(&project, entry, &target));
+            // A UI module's `nix run` (logos-module-builder 0.4.0) opens
+            // it in basecamp's standalone mode via
+            // `nix run ${LOGOS_BASECAMP:-github:logos-co/logos-basecamp}#dev`,
+            // i.e. basecamp `master` unless told otherwise. Point it at the
+            // project's pinned basecamp so `run` and `launch` exercise the
+            // same release. A caller's own LOGOS_BASECAMP wins; flakes that
+            // never read it are unaffected.
+            if std::env::var_os(LOGOS_BASECAMP_ENV_VAR).is_none() {
+                let basecamp = pinned_basecamp_flake(project.config.basecamp_repo.as_ref());
+                println!("  {LOGOS_BASECAMP_ENV_VAR}={basecamp} (the project's pinned basecamp)");
+                cmd.env(LOGOS_BASECAMP_ENV_VAR, basecamp);
+            }
             let err = cmd.exec();
             // exec() only returns on failure.
             bail!("failed to exec `nix run {target}`: {err}");
         }
         other => bail!("unknown --host `{other}`; expected `standalone`"),
+    }
+}
+
+/// Env var logos-module-builder's standalone launcher reads for the basecamp
+/// flake whose `#dev` app it runs (`lib/mkBasecampApp.nix`).
+const LOGOS_BASECAMP_ENV_VAR: &str = "LOGOS_BASECAMP";
+
+/// The project's pinned basecamp as a flake ref without an output, for
+/// [`LOGOS_BASECAMP_ENV_VAR`]. `[repos.basecamp].source` is a git URL (it is
+/// what `setup` clones), so a URL source becomes `git+<url>?rev=<pin>` (or
+/// `?ref=` for a branch or tag); anything else is taken to be a flake ref
+/// already and gets `/<pin>`. Unset fields fall back to scaffold's defaults,
+/// as in `setup`.
+fn pinned_basecamp_flake(repo: Option<&RepoRef>) -> String {
+    let source = repo
+        .map(|r| r.source.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(BASECAMP_SOURCE);
+    let pin = repo
+        .map(|r| r.pin.as_str())
+        .filter(|p| !p.is_empty())
+        .unwrap_or(DEFAULT_BASECAMP_PIN);
+    let is_url = ["https://", "http://", "ssh://", "file://"]
+        .iter()
+        .any(|scheme| source.starts_with(scheme));
+    if is_url {
+        let key = if is_commit_sha(pin) { "rev" } else { "ref" };
+        format!("git+{source}?{key}={pin}")
+    } else if source.starts_with("git+") {
+        let key = if is_commit_sha(pin) { "rev" } else { "ref" };
+        let sep = if source.contains('?') { '&' } else { '?' };
+        format!("{source}{sep}{key}={pin}")
+    } else {
+        format!("{source}/{pin}")
     }
 }
 
@@ -2569,7 +2490,7 @@ fn read_source_metadata_dependencies(src: &BasecampSource) -> Vec<DeclaredDepend
             continue;
         };
         for entry in arr {
-            // Basecamp 0.3.0 accepts both `"name"` and
+            // Basecamp 0.3.0+ accepts both `"name"` and
             // `{"name": …, "version": …, "signer": …}` entries; only the name
             // matters for resolving a flake to install.
             let name = entry
@@ -2649,27 +2570,12 @@ fn resolve_manifest_dependencies(
     let mut new_entries: std::collections::BTreeMap<String, ModuleEntry> =
         std::collections::BTreeMap::new();
     let mut unresolved: Vec<(String, String)> = Vec::new();
-    let mut retired: Vec<(String, String, &str)> = Vec::new();
 
     for (name, (via, local_path, optional)) in declared {
         if captured.contains_key(&name) {
             continue;
         }
         if BASECAMP_PREINSTALLED_MODULES.iter().any(|m| *m == name) {
-            continue;
-        }
-        if let Some((_, why)) = RETIRED_PREINSTALLED_MODULES
-            .iter()
-            .find(|(m, _)| *m == name)
-        {
-            if optional {
-                println!(
-                    "note: optional dependency `{name}` (declared by `{via}`) is no longer a \
-                     basecamp package ({why}); skipping it."
-                );
-            } else {
-                retired.push((name, via, *why));
-            }
             continue;
         }
         if let Some(path) = &local_path {
@@ -2704,26 +2610,6 @@ fn resolve_manifest_dependencies(
             continue;
         }
         unresolved.push((name, via));
-    }
-
-    // A name an older basecamp bundled has no flake to capture and no rev to
-    // pin, so the generic fixes below would be dead ends; the fix is in the
-    // declaring module's own metadata.json.
-    if !retired.is_empty() {
-        let mut msg = String::from(
-            "module dependencies on packages basecamp no longer ships (declared in \
-             metadata.json):\n",
-        );
-        for (name, via, why) in &retired {
-            msg.push_str(&format!("  - `{name}` declared by `{via}`: {why}\n"));
-        }
-        msg.push_str(&format!(
-            "Remove them from `dependencies` in that module's metadata.json and rebuild it \
-             with `logos-module-builder` {DEFAULT_BASECAMP_RELEASE}.\n"
-        ));
-        msg.push_str(COMPAT_DOCS_BREADCRUMB);
-        msg.push('\n');
-        bail!("{msg}");
     }
 
     if !unresolved.is_empty() {
@@ -3212,7 +3098,7 @@ fn lgpm_install_args(
 /// Every case below is a contract mismatch between the `.lgx` and the pinned
 /// `lgpm`, not a bug in the module — and no error names the fix, so the raw
 /// message sends people looking in the wrong place.
-fn lgpm_install_hint(err: &anyhow::Error) -> Option<&'static str> {
+fn lgpm_install_hint(err: &anyhow::Error) -> Option<String> {
     let text = err
         .downcast_ref::<crate::error::CommandFailed>()
         .map(|failed| format!("{}\n{}", failed.stderr, failed.stdout))
@@ -3229,28 +3115,37 @@ fn lgpm_install_hint(err: &anyhow::Error) -> Option<&'static str> {
     // Only the first is a pin-set mismatch scaffold can explain; the rest are
     // package bugs whose own stderr is already the better message.
     if text.contains("content hashes") {
-        // liblgx validates structure + Merkle content hashes on install, and
-        // the CLI's default `warn` signature policy still runs that check.
-        // Packages from pre-0.2 module tooling carry no hashes at all.
-        return Some(
+        // liblgx validates structure + Merkle content hashes on install under
+        // every signature policy (`--allow-unsigned` included). Packages from
+        // pre-0.2 module tooling carry no hashes at all.
+        return Some(format!(
             "this `.lgx` predates the content hashes the pinned `lgpm` validates on install. \
-             Rebuild the module with `logos-module-builder` 0.3.0 (or bundle it with \
+             Rebuild the module with `logos-module-builder` {DEFAULT_MODULE_BUILDER_RELEASE} (or bundle it with \
              `nix-bundle-lgx`), or pin an `[modules.<name>].flake` rev that does. \
              Overriding `[repos.lgpm].pin` to a pre-validation rev is not a fix: basecamp \
-             0.3.0 embeds the validating library too.",
-        );
+             0.4.0 re-hashes every installed package before it loads it."
+        ));
     }
     if text.contains("Forbidden root entry") {
         // The reverse skew: the package is *newer* than the installer. An lgpm
         // older than basecamp 0.3.0's rejects the `assets/` directory (package
         // icons) that `logos-module-builder` 0.3.x adds at the archive root.
+        // Only reachable with a hand-pinned old `lgpm`.
         return Some(
             "this `.lgx` carries a root entry the pinned `lgpm` does not know — it was built \
              by newer module tooling than the installer. Run `logos-scaffold basecamp doctor` \
-             and move `[repos.basecamp]` / `[repos.lgpm]` back to scaffold's default pin set.",
+             and move `[repos.basecamp]` / `[repos.lgpm]` back to scaffold's default pin set."
+                .to_string(),
         );
     }
-    if text.contains("does not contain variant") {
+    // `does not contain variant` is the error line; a dev `lgpm` that finds the
+    // portable variant replaces it with "This is a dev build, which installs
+    // only '-dev' variants…", but its stderr warning (`has no variant matching
+    // this platform`) is printed in both cases.
+    if text.contains("does not contain variant")
+        || text.contains("has no variant matching this platform")
+        || text.contains("installs only '-dev' variants")
+    {
         // The dev stack accepts `<host>-dev` variants, the portable stack bare
         // `<host>` ones; a mismatch here means the module was built for the
         // other stack.
@@ -3258,7 +3153,8 @@ fn lgpm_install_hint(err: &anyhow::Error) -> Option<&'static str> {
             "the `.lgx` has no variant for this stack — a dev basecamp loads `<host>-dev` \
              variants and a portable one loads bare `<host>` variants. Rebuild with the \
              matching flake output (`#lgx` for dev, `#lgx-portable` for portable) or align \
-             `[repos.basecamp].attr`.",
+             `[repos.basecamp].attr`."
+                .to_string(),
         );
     }
     None
@@ -3677,11 +3573,7 @@ fn push_basecamp_doctor_rows(project: &Project, rows: &mut Vec<crate::model::Che
             .as_ref()
             .map(|r| r.pin.as_str())
             .unwrap_or_default();
-        let default_lgpm = default_lgpm_repo(DEFAULT_LGPM_PIN);
-        let lgpm_repo = project.config.lgpm_repo.as_ref().unwrap_or(&default_lgpm);
-        let (status, detail, remediation) = basecamp_repo
-            .and_then(|b| describe_retired_pins(b, lgpm_repo))
-            .unwrap_or_else(|| describe_pin_set(basecamp_pin, lgpm_pin));
+        let (status, detail, remediation) = describe_pin_set(basecamp_pin, lgpm_pin);
         rows.push(CheckRow {
             status,
             name: "basecamp pin set".to_string(),
@@ -3715,22 +3607,11 @@ fn push_basecamp_doctor_rows(project: &Project, rows: &mut Vec<crate::model::Che
                     captured_rev.unwrap_or(&entry.flake),
                     default_rev.unwrap_or(default_ref),
                 ),
-                remediation: Some(
-                    if RETIRED_DEPENDENCY_FLAKES
-                        .iter()
-                        .any(|(n, flake)| n == name && *flake == entry.flake)
-                    {
-                        "this is a retired scaffold default; run `logos-scaffold basecamp setup` \
-                         to move it to the current one."
-                            .to_string()
-                    } else {
-                        format!(
-                            "module may not work against a basecamp release built with the \
-                             scaffold default. Update `[modules.{name}].flake` in scaffold.toml \
-                             to a compatible rev."
-                        )
-                    },
-                ),
+                remediation: Some(format!(
+                    "module may not work against a basecamp release built with the \
+                         scaffold default. Update `[modules.{name}].flake` in scaffold.toml \
+                         to a compatible rev."
+                )),
             });
         }
     }
@@ -3789,9 +3670,6 @@ fn push_basecamp_doctor_rows(project: &Project, rows: &mut Vec<crate::model::Che
 /// state worth warning about — a project that moved one pin and left the other
 /// where it was, which is how an installer and an app end up disagreeing about
 /// package format with no error at install time.
-///
-/// Retired default pins are reported separately, by [`describe_retired_pins`],
-/// which takes precedence over this row.
 ///
 /// Deliberately *not* a warning: a project pinned away from both defaults to a
 /// rev scaffold never shipped (a fork, a release scaffold has not caught up
@@ -3860,50 +3738,6 @@ fn describe_pin_set(
                 )),
             )
         }
-    }
-}
-
-/// Doctor row for a project still on scaffold's retired default pins, or
-/// `None` when it is not. Scaffold supports only the current basecamp release,
-/// so this is a warning either way; the remediation depends on whether
-/// `basecamp setup` can move the pair on its own.
-fn describe_retired_pins(
-    basecamp_repo: &RepoRef,
-    lgpm_repo: &RepoRef,
-) -> Option<(crate::model::CheckStatus, String, Option<String>)> {
-    use crate::model::CheckStatus;
-    let summary = format!(
-        "basecamp {} / lgpm {}",
-        basecamp_repo.pin.chars().take(12).collect::<String>(),
-        lgpm_repo.pin.chars().take(12).collect::<String>()
-    );
-    match retired_pin_status(basecamp_repo, lgpm_repo) {
-        RetiredPins::None => None,
-        RetiredPins::Upgradable(label) => Some((
-            CheckStatus::Warn,
-            format!(
-                "{summary} — basecamp {label}, a retired scaffold default; scaffold supports \
-                 basecamp {DEFAULT_BASECAMP_RELEASE} only"
-            ),
-            Some(
-                "run `logos-scaffold basecamp setup`: it moves a project on a retired default \
-                 pin set to the current one (and rewrites captured default dependency pins), \
-                 then rebuilds."
-                    .to_string(),
-            ),
-        )),
-        RetiredPins::Stuck(label) => Some((
-            CheckStatus::Warn,
-            format!(
-                "{summary} — basecamp {label}, a retired scaffold default, with `lgpm` pinned \
-                 elsewhere; scaffold supports basecamp {DEFAULT_BASECAMP_RELEASE} only"
-            ),
-            Some(format!(
-                "`basecamp setup` will not move one half of a pair it did not write. Set \
-                 `[repos.basecamp].pin` to `{DEFAULT_BASECAMP_PIN}` and `[repos.lgpm].pin` to \
-                 `{DEFAULT_LGPM_PIN}`, then re-run `logos-scaffold basecamp setup`."
-            )),
-        )),
     }
 }
 
@@ -4568,7 +4402,7 @@ mod tests {
     }
 
     /// The pinned `lgpm` validates package structure and Merkle content hashes
-    /// on install — its default `warn` signature policy still runs that check.
+    /// on install under every signature policy.
     /// A `.lgx` from pre-0.2 module tooling has no hashes at all, and upstream's
     /// message names neither the cause nor the fix, so scaffold has to.
     #[test]
@@ -4599,213 +4433,6 @@ mod tests {
     }
 
     #[test]
-    fn upgrade_retired_pins_moves_exact_retired_defaults_only() {
-        for (label, basecamp_pin, lgpm_pin) in RETIRED_BASECAMP_PIN_SETS {
-            let mut basecamp = default_basecamp_repo(basecamp_pin);
-            let mut lgpm = default_lgpm_repo(lgpm_pin);
-            let mut modules = BTreeMap::new();
-            modules.insert(
-                "delivery_module".to_string(),
-                ModuleEntry {
-                    flake: RETIRED_DEPENDENCY_FLAKES[0].1.to_string(),
-                    role: ModuleRole::Dependency,
-                    standalone_app: None,
-                },
-            );
-            modules.insert(
-                "mymod".to_string(),
-                ModuleEntry {
-                    flake: RETIRED_DEPENDENCY_FLAKES[0].1.to_string(),
-                    role: ModuleRole::Project,
-                    standalone_app: None,
-                },
-            );
-            let moved = upgrade_retired_pins(&mut basecamp, &mut lgpm, &mut modules);
-            assert_eq!(basecamp.pin, DEFAULT_BASECAMP_PIN, "{label}");
-            assert_eq!(lgpm.pin, DEFAULT_LGPM_PIN, "{label}");
-            assert_eq!(
-                modules["delivery_module"].flake, BASECAMP_DEPENDENCIES[0].1,
-                "{label}: a captured retired default dependency must move"
-            );
-            assert_eq!(
-                modules["mymod"].flake, RETIRED_DEPENDENCY_FLAKES[0].1,
-                "{label}: project sources are the user's, never rewritten"
-            );
-            assert_eq!(
-                moved.len(),
-                3,
-                "{label}: one line per change, got {moved:?}"
-            );
-        }
-
-        // A deliberate custom pin — or a retired rev from a fork — is left alone.
-        let custom = "0123456789012345678901234567890123456789";
-        let mut basecamp = default_basecamp_repo(custom);
-        let mut lgpm = default_lgpm_repo(custom);
-        let mut forked = default_basecamp_repo(RETIRED_BASECAMP_PIN_SETS[0].1);
-        forked.source = "https://example.com/fork/logos-basecamp.git".to_string();
-        let mut modules = BTreeMap::new();
-        assert!(upgrade_retired_pins(&mut basecamp, &mut lgpm, &mut modules).is_empty());
-        assert!(upgrade_retired_pins(&mut forked, &mut lgpm, &mut modules).is_empty());
-        assert_eq!(basecamp.pin, custom);
-        assert_eq!(forked.pin, RETIRED_BASECAMP_PIN_SETS[0].1);
-    }
-
-    #[test]
-    fn describe_retired_pins_warns_and_names_the_right_fix() {
-        use crate::model::CheckStatus;
-        for (label, basecamp_pin, lgpm_pin) in RETIRED_BASECAMP_PIN_SETS {
-            let (status, detail, remediation) = describe_retired_pins(
-                &default_basecamp_repo(basecamp_pin),
-                &default_lgpm_repo(lgpm_pin),
-            )
-            .expect("a retired default set must be reported");
-            assert_eq!(status, CheckStatus::Warn, "{label}: {detail}");
-            assert!(detail.contains("retired"), "got: {detail}");
-            assert!(
-                remediation.is_some_and(|r| r.contains("basecamp setup")),
-                "remediation must name the command that upgrades"
-            );
-        }
-
-        // Retired basecamp with a hand-picked lgpm: setup will not move it, so
-        // the remediation must not promise that it will.
-        let custom = "0123456789012345678901234567890123456789";
-        let (_, detail, remediation) = describe_retired_pins(
-            &default_basecamp_repo(RETIRED_BASECAMP_PIN_SETS[0].1),
-            &default_lgpm_repo(custom),
-        )
-        .expect("still reported");
-        assert!(detail.contains("pinned elsewhere"), "got: {detail}");
-        assert!(
-            remediation.is_some_and(|r| r.contains(DEFAULT_BASECAMP_PIN)),
-            "must spell out the pins to set by hand"
-        );
-
-        assert!(describe_retired_pins(
-            &default_basecamp_repo(DEFAULT_BASECAMP_PIN),
-            &default_lgpm_repo(DEFAULT_LGPM_PIN)
-        )
-        .is_none());
-    }
-
-    /// The pair only moves together: moving one half of a pair the user
-    /// half-customised would manufacture exactly the split `doctor` warns
-    /// about.
-    #[test]
-    fn upgrade_retired_pins_never_splits_a_pair() {
-        let custom = "0123456789012345678901234567890123456789";
-        let (_, retired_basecamp, retired_lgpm) = RETIRED_BASECAMP_PIN_SETS[0];
-        let dep = || {
-            let mut modules = BTreeMap::new();
-            modules.insert(
-                "delivery_module".to_string(),
-                ModuleEntry {
-                    flake: RETIRED_DEPENDENCY_FLAKES[0].1.to_string(),
-                    role: ModuleRole::Dependency,
-                    standalone_app: None,
-                },
-            );
-            modules
-        };
-
-        // Retired basecamp + custom lgpm: nothing moves, not even the
-        // companion flake (it is built for the current basecamp).
-        let mut basecamp = default_basecamp_repo(retired_basecamp);
-        let mut lgpm = default_lgpm_repo(custom);
-        let mut modules = dep();
-        assert!(upgrade_retired_pins(&mut basecamp, &mut lgpm, &mut modules).is_empty());
-        assert_eq!(
-            (basecamp.pin.as_str(), lgpm.pin.as_str()),
-            (retired_basecamp, custom)
-        );
-        assert_eq!(
-            modules["delivery_module"].flake,
-            RETIRED_DEPENDENCY_FLAKES[0].1
-        );
-
-        // Custom basecamp + retired lgpm: nothing moves either.
-        let mut basecamp = default_basecamp_repo(custom);
-        let mut lgpm = default_lgpm_repo(retired_lgpm);
-        assert!(upgrade_retired_pins(&mut basecamp, &mut lgpm, &mut dep()).is_empty());
-        assert_eq!(lgpm.pin, retired_lgpm);
-
-        // Current basecamp + retired lgpm (a half-finished manual bump): lgpm
-        // catches up, which *closes* a split.
-        let mut basecamp = default_basecamp_repo(DEFAULT_BASECAMP_PIN);
-        let mut lgpm = default_lgpm_repo(retired_lgpm);
-        let moved = upgrade_retired_pins(&mut basecamp, &mut lgpm, &mut BTreeMap::new());
-        assert_eq!(lgpm.pin, DEFAULT_LGPM_PIN);
-        assert_eq!(moved.len(), 1, "{moved:?}");
-
-        // Retired basecamp + lgpm already current: basecamp catches up.
-        let mut basecamp = default_basecamp_repo(retired_basecamp);
-        let mut lgpm = default_lgpm_repo(DEFAULT_LGPM_PIN);
-        upgrade_retired_pins(&mut basecamp, &mut lgpm, &mut BTreeMap::new());
-        assert_eq!(basecamp.pin, DEFAULT_BASECAMP_PIN);
-    }
-
-    #[test]
-    fn persist_retired_pin_upgrade_writes_scaffold_toml_before_announcing() {
-        let tmp = tempdir().expect("tempdir");
-        let mut project = seed_basecamp_project(tmp.path());
-        let (_, retired_basecamp, retired_lgpm) = RETIRED_BASECAMP_PIN_SETS[0];
-        let mut basecamp = default_basecamp_repo(retired_basecamp);
-        let mut lgpm = default_lgpm_repo(retired_lgpm);
-        let lines =
-            persist_retired_pin_upgrade(&mut project, &mut basecamp, &mut lgpm).expect("persist");
-        assert_eq!(lines.len(), 3, "{lines:?}");
-        // The file on disk already carries the new pins — no build ran.
-        let on_disk = load_project_at(tmp.path());
-        assert_eq!(
-            on_disk.config.basecamp_repo.unwrap().pin,
-            DEFAULT_BASECAMP_PIN
-        );
-        assert_eq!(on_disk.config.lgpm_repo.unwrap().pin, DEFAULT_LGPM_PIN);
-
-        // Nothing retired: nothing written, nothing announced.
-        let before = fs::read_to_string(tmp.path().join("scaffold.toml")).unwrap();
-        let lines =
-            persist_retired_pin_upgrade(&mut project, &mut basecamp, &mut lgpm).expect("persist");
-        assert!(lines.is_empty());
-        assert_eq!(
-            fs::read_to_string(tmp.path().join("scaffold.toml")).unwrap(),
-            before
-        );
-    }
-
-    /// `main_ui` (and the 0.1.x examples) have no flake to capture and no rev
-    /// to pin, so the generic unresolved-dependency fixes would be dead ends.
-    #[test]
-    fn resolve_manifest_dependencies_names_the_fix_for_retired_bundled_modules() {
-        let tmp = tempdir().expect("tempdir");
-        seed_module_metadata(tmp.path(), "mymod", &["main_ui"]);
-        let src = BasecampSource::Flake(format!("path:{}#lgx", tmp.path().display()));
-        let err = resolve_manifest_dependencies(&[src], &BTreeMap::new())
-            .expect_err("a required retired module must fail capture")
-            .to_string();
-        assert!(
-            err.contains("`main_ui`") && err.contains("metadata.json"),
-            "{err}"
-        );
-        assert!(
-            !err.contains("basecamp modules --flake"),
-            "no dead-end fixes: {err}"
-        );
-
-        let tmp = tempdir().expect("tempdir");
-        let metadata = serde_json::json!({
-            "name": "mymod",
-            "optional_dependencies": ["counter_qml"],
-        });
-        fs::write(tmp.path().join("metadata.json"), metadata.to_string()).unwrap();
-        let src = BasecampSource::Flake(format!("path:{}#lgx", tmp.path().display()));
-        let added = resolve_manifest_dependencies(&[src], &BTreeMap::new())
-            .expect("an optional retired module is skipped, not fatal");
-        assert!(added.is_empty());
-    }
-
-    #[test]
     fn stale_setup_flags_binaries_built_for_another_pin() {
         let tmp = tempdir().expect("tempdir");
         let mut project = seed_basecamp_project(tmp.path());
@@ -4819,8 +4446,9 @@ mod tests {
             stale_setup(&project, &state("")).is_none(),
             "pre-pin state files pass"
         );
-        let (component, msg) = stale_setup(&project, &state(RETIRED_BASECAMP_PIN_SETS[0].1))
-            .expect("a different pin is stale");
+        let (component, msg) =
+            stale_setup(&project, &state("bbe5da0e038ef19095690f4164a8ddaab0915821"))
+                .expect("a different pin is stale");
         assert_eq!(component, "basecamp");
         assert!(msg.contains("basecamp setup"), "got: {msg}");
     }
@@ -4931,6 +4559,32 @@ mod tests {
     }
 
     #[test]
+    fn pinned_basecamp_flake_follows_the_project_pin() {
+        assert_eq!(
+            pinned_basecamp_flake(None),
+            format!("git+{BASECAMP_SOURCE}?rev={DEFAULT_BASECAMP_PIN}")
+        );
+        let mut repo = default_basecamp_repo("0.4.2");
+        assert_eq!(
+            pinned_basecamp_flake(Some(&repo)),
+            format!("git+{BASECAMP_SOURCE}?ref=0.4.2")
+        );
+        repo.source = "github:someone/logos-basecamp".to_string();
+        repo.pin = DEFAULT_BASECAMP_PIN.to_string();
+        assert_eq!(
+            pinned_basecamp_flake(Some(&repo)),
+            format!("github:someone/logos-basecamp/{DEFAULT_BASECAMP_PIN}")
+        );
+        repo.source = String::new();
+        repo.pin = String::new();
+        assert_eq!(
+            pinned_basecamp_flake(Some(&repo)),
+            pinned_basecamp_flake(None),
+            "blank fields fall back to the defaults, as in setup"
+        );
+    }
+
+    #[test]
     fn is_commit_sha_accepts_only_full_hex_ids() {
         assert!(is_commit_sha(DEFAULT_BASECAMP_PIN));
         assert!(!is_commit_sha("0.3.0"));
@@ -4961,6 +4615,40 @@ mod tests {
         assert!(
             hint.contains("#lgx-portable") && hint.contains("[repos.basecamp].attr"),
             "hint must name both sides of the mismatch, got: {hint}"
+        );
+    }
+
+    /// Since basecamp 0.4.0's `lgpm`, a dev build that finds the portable
+    /// variant replaces the `does not contain variant` error with its own
+    /// wording (logos-basecamp#328). Both the new error and the stderr warning
+    /// lgpm prints in every case must still reach the hint.
+    #[test]
+    fn lgpm_install_hint_explains_the_dev_build_wording() {
+        for stderr in [
+            "Error: This is a dev build, which installs only '-dev' variants; the package \
+             has the portable variant 'linux-amd64'. Use a portable build: \
+             https://github.com/logos-co/logos-basecamp/#portable-builds",
+            "Warning: package '/x.lgx' has no variant matching this platform: tried \
+             [linux-amd64-dev, linux-x86_64-dev], package provides [linux-amd64].",
+        ] {
+            let hint = lgpm_install_hint(&lgpm_failure(stderr))
+                .unwrap_or_else(|| panic!("no hint for: {stderr}"));
+            assert!(hint.contains("#lgx-portable"), "got: {hint}");
+        }
+    }
+
+    /// The hash hint names a module-builder release in a `&'static str`; keep it
+    /// in step with the constant the rest of scaffold quotes.
+    #[test]
+    fn lgpm_install_hint_names_the_current_module_builder_release() {
+        let err = lgpm_failure("Package validation failed: Missing content hashes in manifest");
+        let hint = lgpm_install_hint(&err).unwrap();
+        assert!(
+            hint.contains(&format!(
+                "`logos-module-builder` {}",
+                crate::constants::DEFAULT_MODULE_BUILDER_RELEASE
+            )),
+            "got: {hint}"
         );
     }
 
@@ -5148,7 +4836,7 @@ mod tests {
         assert_eq!(env.get("LOGOS_USER_DIR").map(PathBuf::from), Some(expected));
     }
 
-    /// Basecamp 0.1.x read `LOGOS_DATA_DIR`; scaffold supports only 0.3.0,
+    /// Basecamp 0.1.x read `LOGOS_DATA_DIR`; scaffold supports only 0.4.2,
     /// which never reads it, so `launch` must not invent one.
     #[test]
     fn set_module_root_env_does_not_export_the_retired_data_dir_key() {
@@ -7074,17 +6762,24 @@ mod tests {
     }
 
     /// The bundled set is basecamp's, and it changes with the release: 0.3.0
-    /// folded `main_ui` into the app and added `modules_state`, the module
-    /// lifecycle registry. Every bundled name has to be skipped or
-    /// `basecamp modules` goes hunting for a flake ref that does not exist and
-    /// fails the capture.
+    /// folded `main_ui` into the app and added `modules_state`; 0.4.0 added
+    /// `intents_module`, `app_manager_ui` and `storage_module`. Every bundled
+    /// name has to be skipped or `basecamp modules` goes hunting for a flake
+    /// ref that does not exist (or captures a second storage node).
     #[test]
-    fn resolve_manifest_dependencies_skips_the_0_3_0_bundled_module_names() {
+    fn resolve_manifest_dependencies_skips_the_0_4_0_bundled_module_names() {
         let tmp = tempdir().expect("tempdir");
         seed_module_metadata(
             tmp.path(),
             "mymod",
-            &["package_downloader", "modules_state", "capability_module"],
+            &[
+                "package_downloader",
+                "modules_state",
+                "capability_module",
+                "intents_module",
+                "app_manager_ui",
+                "storage_module",
+            ],
         );
         let project = BasecampSource::Flake(format!("path:{}#lgx", tmp.path().display()));
         let new_entries =
@@ -7135,14 +6830,16 @@ mod tests {
         // which resolves to module_name `storage_module`. The resolver must
         // see that and skip it.
         let tmp = tempdir().expect("tempdir");
-        seed_module_metadata(tmp.path(), "yolo", &["storage_module"]);
+        // `storage_module` itself is bundled since basecamp 0.4.0, so the skip
+        // is exercised with a name basecamp does not ship.
+        seed_module_metadata(tmp.path(), "yolo", &["chat_module"]);
         let project = BasecampSource::Flake(format!("path:{}#lgx", tmp.path().display()));
 
         let mut captured = std::collections::BTreeMap::new();
         captured.insert(
-            "storage_module".to_string(),
+            "chat_module".to_string(),
             ModuleEntry {
-                flake: "github:logos-co/logos-storage-module/abc123#lgx".to_string(),
+                flake: "github:logos-co/logos-chat-module/abc123#lgx".to_string(),
                 role: ModuleRole::Project,
                 standalone_app: None,
             },
@@ -7250,7 +6947,7 @@ mod tests {
 
     fn seed_basecamp_project(root: &Path) -> Project {
         let scaffold_toml = r#"[scaffold]
-version = "0.2.0"
+version = "0.3.0"
 cache_root = "cache"
 
 [repos.lez]
@@ -7348,7 +7045,7 @@ attr = "app"
         // to a _different_ flake. Running modules against the local source
         // must NOT overwrite that entry (user intent wins).
         let scaffold_toml = r#"[scaffold]
-version = "0.2.0"
+version = "0.3.0"
 cache_root = "cache"
 
 [repos.lez]

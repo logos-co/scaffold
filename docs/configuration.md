@@ -1,7 +1,8 @@
 # Configuring `lgs run`
 
-`lgs run` is the inner loop: it chains build (which chains setup), IDL build,
-localnet start, wallet topup, and deploy into one command. It works with no
+`lgs run` is the inner loop: it chains build (which chains setup and, in a
+SPEL project, IDL generation), localnet start, wallet topup, and deploy into
+one command. It works with no
 configuration at all. This page covers the `[run]` section of `scaffold.toml`
 for projects that need to change what the pipeline does, plus the `[build]`
 section that decides how the pipeline compiles guest programs.
@@ -16,18 +17,17 @@ the run aborts at the first non-zero exit. For a `--template spel` project:
 ```toml
 [run]
 post_deploy = [
-  # The owner must already be initialised for the transfer program
-  # (`lgs wallet -- auth-transfer init --account-id <owner>`); see the
-  # spel-template skill.
-  "lgs spel -- initialize --owner Public/<owner-account-id>",
-  "lgs spel -- inspect $(lgs spel -- pda state) --type ProgramState",
+  # `alice` is a wallet label (`lgs wallet -- account new public --label alice`);
+  # see the spel-template skill.
+  "lgs spel -- send --root alice --signer alice -- increment --by 2",
+  "lgs spel -- inspect alice@my_app",
 ]
 ```
 
 The `lgs spel --` passthrough invokes the project-vendored `spel` binary
 so hooks pick up the same pinned version `deploy` used. It reads the program
-binary and IDL from the project's `spel.toml`, so SPEL hooks need neither
-`$SCAFFOLD_GUEST_BIN` nor `$SCAFFOLD_IDL_DIR`.
+address, binary and IDL from the project's `spel.toml` (where `deploy`
+records the address), so SPEL hooks need no `$SCAFFOLD_PROGRAM_ID`.
 
 A single command may also be written as a plain string for brevity:
 `post_deploy = "echo done"`.
@@ -37,14 +37,13 @@ environment variables pre-set:
 
 | Variable | Value |
 |---|---|
-| `SEQUENCER_URL` | `http://127.0.0.1:<port>` (from `scaffold.toml`). This can differ from the address the wallet, and so `deploy`, targets: that comes from `.scaffold/wallet/wallet_config.json` (`sequencers[0].sequencer_addr` from LEZ v0.2.4), which is also what `run`'s `Sequencer:` summary line shows. They agree unless the wallet config names another address |
-| `NSSA_WALLET_HOME_DIR` | Absolute path to project wallet directory (name read by LEZ up to v0.1.2) |
-| `LEE_WALLET_HOME_DIR` | Same path under the name LEZ v0.2.0 reads. Both are always set, so a hook that execs the wallet binary works on either pin |
+| `SEQUENCER_URL` | `http://127.0.0.1:<port>` (from `scaffold.toml`). This can differ from the address the wallet, and so `deploy`, targets: that comes from `.scaffold/wallet/wallet_config.json` (`sequencer.sequencer_addr`), which is also what `run`'s `Sequencer:` summary line shows. `setup` points the wallet at `[localnet].port`, so they agree unless the wallet config was edited by hand |
+| `LEE_WALLET_HOME_DIR` | Absolute path to the project wallet directory, so a hook that execs the wallet binary uses the project wallet |
+| `LEE_WALLET_PASSWORD` | The project wallet's storage password (`LOGOS_SCAFFOLD_WALLET_PASSWORD`, default empty), so the wallet never prompts |
 | `SCAFFOLD_PROJECT_ROOT` | Absolute path to project root |
-| `SCAFFOLD_IDL_DIR` | Absolute path to `[framework.idl].path` (default `idl/`). SPEL projects keep their IDL where `spel.toml` says (the project root), not here |
-| `SCAFFOLD_TOPUP_SKIPPED` | `1` when step 4 was skipped (`topup = false`), `0` when scaffold topped up the wallet. Always set |
-| `SCAFFOLD_DEPLOY_SKIPPED` | `1` when step 5 deployed nothing — either `deploy = false`, or the deploy cache found guest binaries, IDL, config and sequencer unchanged — and `0` when it deployed. Always set |
-| `SCAFFOLD_PROGRAM_ID` | risc0 image ID (hex) of the deployed program. Set only when the project has exactly one deployable program; unset if `spel program-id` cannot extract the ID |
+| `SCAFFOLD_TOPUP_SKIPPED` | `1` when step 3 was skipped (`topup = false`), `0` when scaffold topped up the wallet. Always set |
+| `SCAFFOLD_DEPLOY_SKIPPED` | `1` when step 4 deployed nothing — either `deploy = false`, or the deploy cache found guest binaries, IDL, config and sequencer unchanged — and `0` when it deployed. Always set |
+| `SCAFFOLD_PROGRAM_ID` | The deployed program's on-chain address (its `program_loader` header account, base58), as recorded in `.scaffold/state/deployments.json` by the last deploy. Set only when the project has exactly one deployable program and it has been deployed |
 | `SCAFFOLD_GUEST_BIN` | Absolute path to the guest `.bin`. Set only when the project has exactly one deployable program |
 
 `SCAFFOLD_TOPUP_SKIPPED` and `SCAFFOLD_DEPLOY_SKIPPED` describe the run as a
@@ -62,8 +61,8 @@ picking up the wrong program.
 `run` deploys programs it finds under `methods/guest/src/bin`. A project
 that owns deployment itself — it deploys from a `post_deploy` hook, or keeps
 its guest program outside that default directory — can set `deploy = false`
-to skip scaffold's deploy step (step 5). The pipeline then runs
-build → IDL → localnet → topup → `post_deploy`, without requiring the default
+to skip scaffold's deploy step (step 4). The pipeline then runs
+build → localnet → topup → `post_deploy`, without requiring the default
 program directory to exist. It works inline under `[run]` or per profile:
 
 ```toml
@@ -93,12 +92,12 @@ needs it.
 
 ## Self-funding projects (`topup = false`)
 
-`run` tops up the project's default wallet before deploying (step 4). A
-project that funds its own accounts — e.g. its demo binary claims from the
-faucet at runtime, or a `post_deploy` hook handles funding — can set
+`run` tops up the project's default wallet before deploying (step 3). A
+project that funds its own accounts — e.g. its demo binary transfers from the
+localnet's dev account at runtime, or a `post_deploy` hook handles funding — can set
 `topup = false` to skip that step and keep funding in one place instead of
 splitting it between scaffold and the project. The pipeline then runs
-build → IDL → localnet → deploy → `post_deploy`. It works inline under
+build → localnet → deploy → `post_deploy`. It works inline under
 `[run]` or per profile, and combines with `deploy = false`:
 
 ```toml
@@ -108,15 +107,14 @@ post_deploy = ["cargo run --bin demo"]
 ```
 
 Hooks see `SCAFFOLD_TOPUP_SKIPPED=1` on such a run, so a funding hook can
-claim only when scaffold did not. The topup step itself needs a destination
-address, but on a pin whose wallet config ships preconfigured accounts one is
-already in place by step 4: step 1 of every `lgs run` chains `lgs setup`,
-which seeds `.scaffold/state/wallet.state` from the first preconfigured
-public account whenever that file is missing — and `--reset`, which wipes the
-wallet later, at step 3, re-seeds it before the run continues.
+fund only when scaffold did not. The topup step itself needs a destination
+address, and one is always in place by step 3: step 1 of every `lgs run`
+chains `lgs setup`, which creates a default account and records it in
+`.scaffold/state/wallet.state` whenever that file is missing — and `--reset`,
+which wipes the wallet at step 2, re-creates it before the run continues.
 
 Skipping topup does not move the funding requirement, only the responsibility
-for meeting it. With the default `deploy = true`, step 5 still runs against
+for meeting it. With the default `deploy = true`, step 4 still runs against
 whatever the wallet holds — so if the deploy path needs funds, the project
 has to provide them *before* deploy, not from a `post_deploy` hook that runs
 after it. A project that funds from a hook generally wants `deploy = false`
@@ -155,7 +153,7 @@ glob (or `include` is unset, meaning "any path") **and** matches zero
 `exclude` globs — `exclude` always wins. Globs are project-relative,
 gitignore-style: `**` spans path segments, `*`/`?` match within a segment,
 and a slash-less pattern (`Cargo.lock`) matches at any depth. `.scaffold`,
-`target`, `.git`, and the IDL output dir are always ignored regardless of
+`target`, `.git`, and a SPEL project's generated IDL files are always ignored regardless of
 these filters. Override the debounce per invocation with
 `lgs run --watch --watch-debounce-ms 1500` (CLI wins over
 `[run.watch].debounce_ms`, which wins over the 500ms default).
@@ -225,8 +223,8 @@ when `guest = "docker"` (the default) but Docker or `cargo-risczero` is missing.
 
 - The whole project directory is the Docker build context (risc0 excludes
   `.git`, `target`, `node_modules`, and `tmp`, but nothing else). A project
-  root holding large generated data — extracted circuits under
-  `.scaffold/circuits`, vendored dependency checkouts — makes each build's
+  root holding large generated data — vendored dependency checkouts,
+  the localnet's chain database under `.scaffold/localnet` — makes each build's
   context transfer slower.
 - The builder image is ~1.7 GB on first pull, and the container rebuilds the
   guest from scratch rather than reusing your local cargo cache.

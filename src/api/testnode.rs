@@ -51,8 +51,7 @@ pub use crate::testnode::pins::{
     TestNodeCheckCategory, TestNodeDoctorReport, TestNodePins,
 };
 pub use crate::testnode::state::{
-    PrivateSeedAccount, PublicSeedAccount, SeedAccountState, SeedError, SeededState, StateSchema,
-    StateSnapshot,
+    PrivateSeedAccount, PublicSeedAccount, SeedError, SeededState, StateSchema, StateSnapshot,
 };
 pub use crate::testnode::{
     BlockTimingOverrides, PortSelection, TestNodeConfig, TestNodeInfo, TestNodeStatus,
@@ -169,14 +168,14 @@ impl TestNode {
     }
 }
 
-/// Resolve the LEZ and circuits pins test-node commands will use for
+/// Resolve the LEZ pin test-node commands will use for
 /// `project`: overrides win, then the project's `scaffold.toml`, then
 /// scaffold defaults. Read-only — nothing is cloned, built, or downloaded.
 pub fn resolve_test_node_pins(project: &Project, overrides: &PinOverrides) -> Result<TestNodePins> {
     crate::testnode::pins::resolve_test_node_pins(&project.inner, overrides).map_err(classify)
 }
 
-/// Resolve pins, materialise the LEZ checkout and circuits release, and
+/// Resolve pins, materialise the LEZ checkout, and
 /// build the standalone sequencer for those pins. Managed cache checkouts
 /// may be cloned/fetched/checked out; caller-provided checkouts are only
 /// validated (clean worktree at the requested commit) and never modified.
@@ -190,7 +189,7 @@ pub fn prepare_test_node(
 }
 
 /// Run the test-node health checks: pin drift, checkout state (missing,
-/// dirty, mismatched commit), sequencer binary, circuits release, platform
+/// dirty, mismatched commit), sequencer binary, platform
 /// support — each reported as a separate categorized check.
 pub fn doctor_test_node(project: &Project) -> Result<TestNodeDoctorReport> {
     crate::testnode::pins::doctor_test_node(&project.inner).map_err(classify)
@@ -212,18 +211,6 @@ pub fn seed_state(
     output_dir: Option<&Path>,
 ) -> Result<SeededState> {
     crate::testnode::state::seed_state(&project.inner, input.as_ref(), output_dir).map_err(classify)
-}
-
-/// Export named public accounts from a running node into an
-/// `lgs-state-snapshot/1` file usable by [`seed_state`].
-pub fn export_state_snapshot(
-    rpc_url: &str,
-    account_ids: &[String],
-    lez_commit: Option<String>,
-    output: impl AsRef<Path>,
-) -> Result<StateSnapshot> {
-    crate::testnode::state::export_state_snapshot(rpc_url, account_ids, lez_commit, output.as_ref())
-        .map_err(classify)
 }
 
 /// Start a node, run `command` with the node's connection details exported
@@ -274,7 +261,7 @@ mod tests {
         fs::write(
             root.join("scaffold.toml"),
             r#"[scaffold]
-version = "0.2.0"
+version = "0.3.0"
 cache_root = "cache"
 
 [repos.lez]

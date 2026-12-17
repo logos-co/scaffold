@@ -10,19 +10,29 @@
 
 Do not use scaffold-generated wallets or keys for real funds or production environments.
 
-## Deterministic Local Password
+## Local Wallet Password
 
-Scaffold wallet automation uses a deterministic local password by default for onboarding UX.
+The project wallet (`.scaffold/wallet/`) is a local development wallet. By default scaffold
+creates it with an **empty** storage password, which the LEZ wallet treats as "unencrypted":
+the keys sit in plain form under `.scaffold/wallet/`, and the template's example runners open
+the wallet without a prompt.
 
-Override with:
+To encrypt it, set a password before the first `setup` (or the first `run`, which chains
+`setup`):
 
 ```bash
 export LOGOS_SCAFFOLD_WALLET_PASSWORD='<your-local-dev-password>'
 ```
 
-This override applies to scaffold commands that submit wallet password input (`setup`, `wallet`, `deploy`, `doctor` checks).
+Scaffold hands the value to every wallet and spel subprocess as `LEE_WALLET_PASSWORD`, which
+the LEZ wallet reads instead of prompting. Keep it exported for every later command; for a
+direct `cargo run --bin run_*`, export `LEE_WALLET_PASSWORD` yourself. A wallet created under
+one password cannot be opened with another: re-run with `run --reset` (which wipes the wallet
+and re-creates it) after changing it.
 
-Export it **before the first `setup`** (or the first `run`, which chains `setup`). Against a LEZ pin whose debug wallet config ships no preconfigured account — v0.2.0 ships none — `setup` seeds the default wallet by running `wallet account list` against `.scaffold/wallet` with that password on stdin, which makes the wallet CLI create its persistent storage on first use. The deterministic password therefore guards freshly created key material, not just storage the debug config pre-seeded, and the resulting address is recorded in `.scaffold/state/wallet.state` as the default topup destination. If storage was already created under the default, export the override and re-run with `run --reset`, which wipes the wallet and re-seeds it.
+`setup` also imports the localnet's **dev funder** account, whose secret key is public (it is
+LEZ's own test key, funded by the local network's genesis). It exists only on scaffold's
+localnet and test nodes; never send it real funds.
 
 ## Repository Hygiene
 

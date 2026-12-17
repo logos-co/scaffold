@@ -82,7 +82,7 @@ fn clean_log(lines: &[String]) -> Vec<String> {
 }
 
 fn programs(project: &Project) -> crate::DynResult<Vec<ProgramRow>> {
-    let names = discover_deployable_programs(&project.root)?;
+    let names = discover_deployable_programs(project)?;
     let binaries = discover_project_binaries(project, &names);
     // Same check `lgs run` makes before skipping a deploy: every build hash
     // matches the recorded one and the sequencer is the one deployed to.

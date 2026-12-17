@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context};
 use walkdir::WalkDir;
@@ -13,25 +12,23 @@ use crate::process::{run_with_stdin, EchoGuard};
 use crate::project::{load_project, resolve_repo_path};
 use crate::DynResult;
 
+use super::deployments::record_deployment;
 use super::wallet_support::{
-    default_sequencer_http_url_for_project, extract_tx_identifier, load_wallet_runtime,
-    probe_sequencer_reachable, rpc_get_last_block_id, sequencer_connectivity_failure_with_probe,
-    sequencer_unreachable_hint, set_wallet_home_env, summarize_command_failure, wallet_password,
+    default_sequencer_http_url_for_project, load_wallet_runtime, probe_sequencer_reachable,
+    read_default_wallet_address, rpc_get_last_block_id, sequencer_connectivity_failure_with_probe,
+    sequencer_unreachable_hint, set_wallet_home_env, summarize_command_failure,
     RpcReachabilityError,
 };
 
 /// Roots searched for guest `.bin` artefacts. Four layouts exist: risc0's
 /// default workspace layout emits to `target/riscv-guest/...` (what
-/// `embed_methods()` produces for the scaffold template), sub-crate builds can
+/// `embed_methods()` produces for the default template), sub-crate builds can
 /// land in `methods/target/...`, the deterministic Docker build
 /// (`[build].guest = "docker"`) emits to
 /// `target/riscv-guest-docker/riscv32im-risc0-zkvm-elf/docker/`, and
 /// `cargo risczero build` (`make build` in spel projects) writes to
-/// `methods/guest/target/riscv32im-risc0-zkvm-elf/docker/`. Discovery walks
-/// all four so renamed projects work regardless of which layout cargo/risc0
-/// chose. The `methods/...` entries are the same project-relative directory
-/// that `build.rs` compiles via `crate::constants::METHODS_DIR`; keep them in
-/// sync.
+/// `guest/target/riscv32im-risc0-zkvm-elf/docker/`. Discovery walks all four
+/// so renamed projects work regardless of which layout cargo/risc0 chose.
 const GUEST_BIN_SEARCH_ROOTS: &[&str] = &[
     crate::constants::GUEST_DOCKER_TARGET_DIR,
     "target/riscv-guest",
@@ -40,49 +37,17 @@ const GUEST_BIN_SEARCH_ROOTS: &[&str] = &[
 ];
 
 /// Where `cargo risczero build` (`make build` in spel projects) writes guests.
-const SPEL_GUEST_TARGET_DIR: &str = "methods/guest/target";
+const SPEL_GUEST_TARGET_DIR: &str = "guest/target";
 
-/// `spel program-id` line prefix that carries the risc0 image ID — the value
-/// the sequencer uses as the on-chain program ID. Format is whitespace-tolerant:
-/// `   ImageID (hex bytes): <64 hex chars>`.
-const SPEL_IMAGE_ID_PREFIX: &str = "ImageID (hex bytes):";
-
-/// Multi-program deploys are paced to one program per sequencer block.
-///
-/// The pinned LEZ sequencer settles every produced block to bedrock as a
-/// single channel inscription with a hard payload cap (917_504 bytes at the
-/// current pin). A block that batches several deployment transactions — each
-/// carrying a full guest ELF, ~370 KiB per template program — exceeds that
-/// cap and the sequencer panics fatally in `encode_channel_inscribe`, taking
-/// the localnet down mid-deploy. Until LEZ splits or rejects oversized
-/// inscriptions gracefully, wait after each successful submission for the
-/// head block id to advance (block production drains the mempool) before
-/// submitting the next program, so each deployment lands in its own block.
-///
-/// Pacing fails CLOSED: if the head cannot be confirmed to advance (stalled
-/// block production, or the post-submission baseline read keeps erroring),
-/// the remaining programs are marked failed instead of being submitted
-/// unpaced — continuing blind is exactly the batch-into-one-block crash this
-/// exists to prevent. Scope: pacing is per-process. Concurrent deploy
-/// processes (or any other client submitting deployment transactions to the
-/// same sequencer) are not serialized by scaffold; the sequencer itself is
-/// the only place that invariant can be enforced, tracked upstream.
-const DEPLOY_PACING_POLL_INTERVAL: Duration = Duration::from_millis(500);
-/// Generous ceiling: covers the 15s localnet default `block_create_timeout`
-/// with margin. On expiry the deploy aborts fail-closed (see above); raise
-/// via `LOGOS_SCAFFOLD_DEPLOY_PACING_TIMEOUT_MS` when a project runs blocks
-/// longer than this ceiling.
-const DEPLOY_PACING_TIMEOUT: Duration = Duration::from_secs(90);
-
-/// `LOGOS_SCAFFOLD_DEPLOY_PACING_TIMEOUT_MS` overrides the pacing ceiling —
-/// integration tests and fast-block test-node setups (500ms blocks) have no
-/// reason to sit out the full localnet-sized wait when a head never advances.
-fn deploy_pacing_timeout() -> Duration {
-    std::env::var("LOGOS_SCAFFOLD_DEPLOY_PACING_TIMEOUT_MS")
-        .ok()
-        .and_then(|raw| raw.parse::<u64>().ok())
-        .map(Duration::from_millis)
-        .unwrap_or(DEPLOY_PACING_TIMEOUT)
+/// Where a project keeps its guest program sources, one `<name>.rs` per
+/// program: `methods/guest/src/bin` for the default template, `guest/src/bin`
+/// for a spel project (spel 0.8's layout).
+pub(crate) fn program_sources_dir(project: &Project) -> PathBuf {
+    if project.config.framework.kind == FRAMEWORK_KIND_SPEL {
+        project.root.join("guest/src/bin")
+    } else {
+        project.root.join("methods/guest/src/bin")
+    }
 }
 
 pub(crate) fn cmd_deploy(
@@ -121,73 +86,70 @@ pub(crate) fn deploy_for_project(
     let wallet = load_wallet_runtime(project)?;
     let spel_bin =
         resolve_repo_path(project, &project.config.spel, "spel")?.join(SPEL_BIN_REL_PATH);
-
+    if !spel_bin.is_file() {
+        bail!(
+            "vendored spel binary not found at {}; deploys go through `spel deploy`. Run \
+             `logos-scaffold setup` first.",
+            spel_bin.display()
+        );
+    }
+    let Some(payer) = read_default_wallet_address(&project.root)? else {
+        bail!(
+            "deploy needs a funded fee payer, and no default wallet is set. Run \
+             `logos-scaffold setup` (it creates one) and `logos-scaffold wallet topup`."
+        );
+    };
     let sequencer_addr = wallet
         .sequencer_addr
         .clone()
         .unwrap_or_else(|| default_sequencer_http_url_for_project(project));
 
-    // --program-path: deploy a single custom ELF directly, skip auto-discovery
+    // (program, binary) pairs to deploy, or a recorded failure for a program
+    // whose binary is missing.
+    let mut targets: Vec<(String, Option<PathBuf>)> = Vec::new();
     if let Some(custom_path) = program_path {
         if !custom_path.exists() {
             bail!("program binary not found at `{}`", custom_path.display());
         }
-        let program_name = custom_path
+        let name = custom_path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("unknown")
             .to_string();
-        let result = deploy_single_program(
-            &wallet,
-            &program_name,
-            &custom_path,
-            &sequencer_addr,
-            &spel_bin,
-            json,
-        )?;
-        return Ok(vec![result]);
-    }
-
-    let available_programs = discover_deployable_programs(&project.root)?;
-    if available_programs.is_empty() {
-        bail!(
-            "no deployable programs found in `{}`",
-            project.root.join("methods/guest/src/bin").display()
-        );
-    }
-
-    let selected_programs = resolve_selected_programs(program_name, &available_programs)?;
-    let discovered = discover_project_binaries(project, &selected_programs);
-    // stderr, so `--json` stdout stays a single object.
-    for (_, ignored) in ignored_docker_artifacts(project, &selected_programs) {
-        eprintln!(
-            "note: ignoring {} — docker output outside {} is not from `lgs build`, \
-             which decides what deploy ships",
-            ignored.display(),
-            owned_docker_root(project)
-        );
+        targets.push((name, Some(custom_path)));
+    } else {
+        let available_programs = discover_deployable_programs(project)?;
+        if available_programs.is_empty() {
+            bail!(
+                "no deployable programs found in `{}`",
+                program_sources_dir(project).display()
+            );
+        }
+        let selected_programs = resolve_selected_programs(program_name, &available_programs)?;
+        let discovered = discover_project_binaries(project, &selected_programs);
+        // stderr, so `--json` stdout stays a single object.
+        for (_, ignored) in ignored_docker_artifacts(project, &selected_programs) {
+            eprintln!(
+                "note: ignoring {} — docker output outside {} is not from `lgs build`, \
+                 which decides what deploy ships",
+                ignored.display(),
+                owned_docker_root(project)
+            );
+        }
+        for program in selected_programs {
+            let binary = discovered.get(&program).cloned();
+            targets.push((program, binary));
+        }
     }
 
     preflight_sequencer_reachability(&sequencer_addr)?;
 
     // Suppress the per-subprocess `$ <cmd>` echoes while `--json` is in
-    // effect so stdout stays a single JSON object. RAII guard restores echo
-    // state on scope exit even if a `?` or panic interrupts the loop.
+    // effect so stdout stays a single JSON object.
     let _echo_guard = json.then(EchoGuard::suppress);
 
-    // One program per block (see DEPLOY_PACING_* docs). Single-program
-    // deploys never pace; the head read after each successful submission is
-    // what the next iteration waits on. Both pacing failure modes abort the
-    // remaining submissions (fail-closed) rather than continue unpaced.
-    let pace_deploys = selected_programs.len() > 1;
-    let mut prev_submission_head: Option<u64> = None;
-
-    // The reachability probe asks a network-level question whose answer is the
-    // same for every program in this run, so cache it: if the sequencer dies
-    // mid-deploy and several programs fail in a row, they issue at most one
-    // probe between them and cannot disagree with each other. The per-program
-    // text classification still runs per program; only the socket probe is
-    // memoized here.
+    // The reachability probe's answer is the same for every program in this
+    // run, so cache it: a sequencer dying mid-deploy costs one probe.
     let cached_reachable: std::cell::Cell<Option<bool>> = std::cell::Cell::new(None);
     let probe_once = |addr: &str| match cached_reachable.get() {
         Some(reachable) => reachable,
@@ -198,37 +160,10 @@ pub(crate) fn deploy_for_project(
         }
     };
 
+    let is_spel = project.config.framework.kind == FRAMEWORK_KIND_SPEL;
     let mut results = Vec::new();
-    let mut remaining = selected_programs.into_iter();
-    while let Some(program) = remaining.next() {
-        if let Some(prev_head) = prev_submission_head.take() {
-            if !json {
-                println!(
-                    "Waiting for a new block past {prev_head} before the next deployment \
-                     (one program per block; bedrock inscription size cap)..."
-                );
-            }
-            if !wait_for_block_past(
-                &sequencer_addr,
-                prev_head,
-                deploy_pacing_timeout(),
-                DEPLOY_PACING_POLL_INTERVAL,
-            ) {
-                let detail = format!(
-                    "deploy pacing aborted: sequencer head did not advance past block \
-                     {prev_head} within {}s; refusing to submit further program ELFs into \
-                     the same block (the pinned sequencer crashes on oversized bedrock \
-                     inscriptions). Raise LOGOS_SCAFFOLD_DEPLOY_PACING_TIMEOUT_MS if this \
-                     project's block interval exceeds the ceiling, then re-run \
-                     `logos-scaffold deploy` for the remaining programs.",
-                    deploy_pacing_timeout().as_secs()
-                );
-                abort_remaining_programs(program, &mut remaining, &detail, json, &mut results);
-                break;
-            }
-        }
-
-        let Some(binary_path) = discovered.get(&program).cloned() else {
+    for (program, binary_path) in targets {
+        let Some(binary_path) = binary_path else {
             if !json {
                 let searched = GUEST_BIN_SEARCH_ROOTS
                     .iter()
@@ -239,49 +174,54 @@ pub(crate) fn deploy_for_project(
                 println!("  Error: missing binary `{program}.bin` (searched: {searched})");
                 println!("  Hint: run `logos-scaffold build` first.");
             }
-            results.push(DeployResult {
+            results.push(DeployResult::failed(
                 program,
-                status: DeployStatus::Failed,
-                detail: "missing program binary".to_string(),
-                tx: None,
-                program_id: None,
-            });
+                "missing program binary".to_string(),
+            ));
             continue;
         };
 
-        let mut command = Command::new(&wallet.wallet_binary);
+        // `spel deploy` creates the header and segment accounts, uploads the
+        // program through `program_loader`, checks the header landed, and
+        // prints its address alone on stdout. In a spel project it also
+        // records the address in spel.toml (what `lgs spel -- send` reads);
+        // elsewhere `--no-save` keeps it out of any spel.toml.
+        let mut command = Command::new(&spel_bin);
         set_wallet_home_env(&mut command, &wallet.wallet_home);
-        command.arg("deploy-program").arg(&binary_path);
-
-        let output = match run_with_stdin(command, format!("{}\n", wallet_password())) {
+        command
+            .current_dir(&project.root)
+            .arg("deploy")
+            .arg(&binary_path)
+            .arg("--fee-payer")
+            .arg(&payer);
+        if !is_spel {
+            command.arg("--no-save");
+        }
+        let output = match run_with_stdin(command, String::new()) {
             Ok(output) => output,
             Err(err) => {
                 if !json {
                     println!("FAIL {program} deployment failed");
-                    println!("  Error: failed to execute wallet command: {err}");
+                    println!("  Error: failed to execute spel deploy: {err}");
                 }
-                results.push(DeployResult {
+                results.push(DeployResult::failed(
                     program,
-                    status: DeployStatus::Failed,
-                    detail: format!("wallet command invocation failed: {err}"),
-                    tx: None,
-                    program_id: None,
-                });
+                    format!("spel deploy invocation failed: {err}"),
+                ));
                 continue;
             }
         };
 
-        let tx = extract_tx_identifier(&output.stdout, &output.stderr);
-
-        if !output.status.success() {
+        let address = output
+            .stdout
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|line| is_base58_account_id(line))
+            .map(str::to_string);
+        let Some(address) = address.filter(|_| output.status.success()) else {
             let summary = summarize_command_failure(&output.stdout, &output.stderr);
             let combined = format!("{}\n{}", output.stdout, output.stderr);
-            // `preflight_sequencer_reachability` already bails on a
-            // Connectivity error before this loop starts, so by the time we
-            // get here the sequencer answered RPC moments ago. This call
-            // mainly earns its keep if the sequencer dies mid-deploy. The probe
-            // is memoized via `probe_once`, so a mid-deploy death costs one
-            // probe for the whole run rather than one per remaining program.
             let connectivity_failure =
                 sequencer_connectivity_failure_with_probe(&combined, &sequencer_addr, probe_once);
             if !json {
@@ -289,8 +229,13 @@ pub(crate) fn deploy_for_project(
                 println!("  Error: {summary}");
                 if connectivity_failure {
                     println!("  Hint: {}", sequencer_unreachable_hint(&sequencer_addr));
+                } else if combined.contains("nsufficient") || combined.contains("balance") {
+                    println!(
+                        "  Hint: the fee payer {payer} may be out of funds; run \
+                         `logos-scaffold wallet topup`."
+                    );
                 } else {
-                    println!("  Hint: inspect sequencer logs and retry.");
+                    println!("  Hint: inspect `logos-scaffold localnet logs` and retry.");
                 }
             }
             let detail = if connectivity_failure {
@@ -298,114 +243,60 @@ pub(crate) fn deploy_for_project(
             } else {
                 summary
             };
-            results.push(DeployResult {
-                program,
-                status: DeployStatus::Failed,
-                detail,
-                tx,
-                program_id: None,
-            });
+            results.push(DeployResult::failed(program, detail));
             continue;
-        }
+        };
 
-        let program_id = extract_program_id(&spel_bin, &binary_path);
-
+        record_deployment(&project.root, &program, &address)?;
         if !json {
-            println!("OK  {program} submitted");
-            if let Some(tx) = &tx {
-                println!("  tx: {tx}");
-            }
-            print_program_id_line(&program_id);
+            println!("OK  {program} deployed");
+            println!("  Binary: {}", binary_path.display());
+            println!("  program_id: {address}");
         }
         results.push(DeployResult {
             program,
-            status: DeployStatus::Submitted,
-            detail: "wallet submission command exited successfully".to_string(),
-            tx,
-            program_id,
+            status: DeployStatus::Deployed,
+            detail: "deployed through program_loader; the header account is the program id"
+                .to_string(),
+            tx: None,
+            program_id: Some(address),
         });
-
-        if pace_deploys {
-            // Head is read AFTER the wallet reported mempool admission: the
-            // next iteration then waits for a strictly newer block, which is
-            // guaranteed to have drained this submission from the mempool.
-            // (Racing a just-sealed block costs one extra wait interval, never
-            // a lost pacing guarantee.) Transient RPC errors are retried up to
-            // the pacing deadline; if no baseline can be established the
-            // remaining programs are aborted — submitting the next ELF without
-            // a baseline would skip the pacing wait entirely and can recreate
-            // the oversized-block crash.
-            match read_head_with_retry(
-                &sequencer_addr,
-                deploy_pacing_timeout(),
-                DEPLOY_PACING_POLL_INTERVAL,
-            ) {
-                Some(head) => prev_submission_head = Some(head),
-                None => {
-                    let detail = format!(
-                        "deploy pacing aborted: could not read the sequencer head after \
-                         submitting the previous program (retried for {}s); refusing to \
-                         submit further program ELFs without a pacing baseline (the pinned \
-                         sequencer crashes on oversized bedrock inscriptions). Check \
-                         `logos-scaffold localnet status`, then re-run `logos-scaffold \
-                         deploy` for the remaining programs.",
-                        deploy_pacing_timeout().as_secs()
-                    );
-                    // When this was the last program there is nothing left to
-                    // guard — the submission above already succeeded.
-                    if let Some(next_program) = remaining.next() {
-                        abort_remaining_programs(
-                            next_program,
-                            &mut remaining,
-                            &detail,
-                            json,
-                            &mut results,
-                        );
-                    }
-                    break;
-                }
-            }
-        }
     }
 
     let success_count = results
         .iter()
-        .filter(|result| matches!(result.status, DeployStatus::Submitted))
+        .filter(|result| matches!(result.status, DeployStatus::Deployed))
         .count();
-    let failed_count = results
-        .iter()
-        .filter(|result| matches!(result.status, DeployStatus::Failed))
-        .count();
+    let failed_count = results.len() - success_count;
 
     if json {
-        // Single-line JSON object on stdout. One entry per attempted
-        // program; absent fields (tx, program_id) are omitted, not nulled,
-        // matching the single-program --program-path contract. Failed
-        // entries carry `error` instead of `program_id`.
         let entries: Vec<serde_json::Value> =
             results.iter().map(render_deploy_result_json).collect();
         let value = serde_json::json!({ "deploys": entries });
         println!("{}", serde_json::to_string(&value)?);
     } else {
-        // The note explains how to read a "submitted" result; with nothing submitted it only
-        // contradicts the summary right below it.
-        if success_count > 0 {
-            println!("Note: Submission confirmed by wallet exit status; deploy inclusion receipt is not currently exposed by LEZ wallet/RPC for scaffold. Program ID is computed locally from the submitted ELF.");
-        }
         println!("Summary:");
         println!("  Succeeded: {success_count}");
         println!("  Failed: {failed_count}");
         println!("  Results:");
         for result in &results {
-            // Per-program details (program_id, tx) are printed once in the OK
-            // block above. Summary only carries the status label + detail to
-            // stay terse and avoid grep ambiguity ("which line is canonical?").
             println!("    {}: {}", result.program, result.status.label());
-            println!("      {}", result.detail);
+            // A deploy's address is printed above; only a failure needs its why.
+            if matches!(result.status, DeployStatus::Failed) {
+                println!("      {}", result.detail);
+            }
         }
     }
 
     Ok(results)
+}
+
+/// A 32-byte base58 account id (what `spel deploy` prints on success).
+fn is_base58_account_id(text: &str) -> bool {
+    !text.is_empty()
+        && bs58::decode(text)
+            .into_vec()
+            .is_ok_and(|bytes| bytes.len() == 32)
 }
 
 pub(crate) fn render_deploy_result_json(result: &DeployResult) -> serde_json::Value {
@@ -426,7 +317,7 @@ pub(crate) fn render_deploy_result_json(result: &DeployResult) -> serde_json::Va
         obj.insert("tx".to_string(), serde_json::Value::String(tx.clone()));
     }
     match result.status {
-        DeployStatus::Submitted => {
+        DeployStatus::Deployed => {
             if let Some(id) = &result.program_id {
                 obj.insert(
                     "program_id".to_string(),
@@ -442,83 +333,6 @@ pub(crate) fn render_deploy_result_json(result: &DeployResult) -> serde_json::Va
         }
     }
     serde_json::Value::Object(obj)
-}
-
-/// Poll the sequencer until its last block id exceeds `submitted_at_head`,
-/// i.e. at least one block was produced after the caller's submission was
-/// admitted. Returns `true` when the head advanced and `false` on timeout —
-/// the caller decides the consequence (deploy aborts fail-closed). RPC
-/// hiccups are retried until the deadline rather than treated as fatal.
-fn wait_for_block_past(
-    sequencer_addr: &str,
-    submitted_at_head: u64,
-    timeout: Duration,
-    poll_interval: Duration,
-) -> bool {
-    poll_head(sequencer_addr, timeout, poll_interval, |head| {
-        head > submitted_at_head
-    })
-    .is_some()
-}
-
-/// Read the sequencer head, retrying transient RPC failures until `timeout`.
-/// Used for the post-submission pacing baseline: a single blip must not
-/// silently disable pacing for the next program (fail-open), so the read is
-/// retried and `None` — returned only after the full deadline of consecutive
-/// failures — makes the caller abort the remaining submissions instead.
-fn read_head_with_retry(
-    sequencer_addr: &str,
-    timeout: Duration,
-    poll_interval: Duration,
-) -> Option<u64> {
-    poll_head(sequencer_addr, timeout, poll_interval, |_| true)
-}
-
-/// Poll the sequencer head until `accept` takes it or `timeout` elapses.
-fn poll_head(
-    sequencer_addr: &str,
-    timeout: Duration,
-    poll_interval: Duration,
-    accept: impl Fn(u64) -> bool,
-) -> Option<u64> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if let Ok(head) = rpc_get_last_block_id(sequencer_addr) {
-            if accept(head) {
-                return Some(head);
-            }
-        }
-        if Instant::now() >= deadline {
-            return None;
-        }
-        std::thread::sleep(poll_interval);
-    }
-}
-
-/// Fail-closed tail of a paced deploy: mark `first_unsubmitted` and every
-/// program still queued behind it as failed with `detail`, printing the
-/// per-program FAIL lines unless in `--json` mode. Submitting them without a
-/// confirmed pacing boundary is what this refuses to do.
-fn abort_remaining_programs(
-    first_unsubmitted: String,
-    remaining: &mut std::vec::IntoIter<String>,
-    detail: &str,
-    json: bool,
-    results: &mut Vec<DeployResult>,
-) {
-    for program in std::iter::once(first_unsubmitted).chain(remaining) {
-        if !json {
-            println!("FAIL {program} not submitted");
-            println!("  Error: {detail}");
-        }
-        results.push(DeployResult {
-            program,
-            status: DeployStatus::Failed,
-            detail: detail.to_string(),
-            tx: None,
-            program_id: None,
-        });
-    }
 }
 
 fn preflight_sequencer_reachability(sequencer_addr: &str) -> DynResult<()> {
@@ -544,8 +358,8 @@ fn preflight_sequencer_reachability(sequencer_addr: &str) -> DynResult<()> {
     }
 }
 
-pub(crate) fn discover_deployable_programs(project_root: &Path) -> DynResult<Vec<String>> {
-    let programs_dir = project_root.join("methods/guest/src/bin");
+pub(crate) fn discover_deployable_programs(project: &Project) -> DynResult<Vec<String>> {
+    let programs_dir = program_sources_dir(project);
     if !programs_dir.exists() {
         bail!(
             "missing deployable program directory at {}",
@@ -599,206 +413,45 @@ fn resolve_selected_programs(
     )
 }
 
-fn deploy_single_program(
-    wallet: &super::wallet_support::WalletRuntimeContext,
-    program_name: &str,
-    binary_path: &Path,
-    sequencer_addr: &str,
-    spel_bin: &Path,
-    json: bool,
-) -> DynResult<DeployResult> {
-    preflight_sequencer_reachability(sequencer_addr)?;
-
-    let mut command = std::process::Command::new(&wallet.wallet_binary);
-    set_wallet_home_env(&mut command, &wallet.wallet_home);
-    command.arg("deploy-program").arg(binary_path);
-
-    // Suppress the `$ <cmd>` echo on stdout for --json so the output is a
-    // pure JSON object that pipes cleanly into `jq`. RAII guard restores echo
-    // state on scope exit so `?` propagation below is safe.
-    let _echo_guard = json.then(EchoGuard::suppress);
-    let output = run_with_stdin(command, format!("{}\n", wallet_password()))
-        .context("failed to execute wallet deploy-program command")?;
-
-    let tx = extract_tx_identifier(&output.stdout, &output.stderr);
-
-    if !output.status.success() {
-        let summary = summarize_command_failure(&output.stdout, &output.stderr);
-        if json {
-            let value = serde_json::json!({
-                "status": "failed",
-                "program": program_name,
-                "error": summary,
-            });
-            eprintln!("{}", serde_json::to_string(&value)?);
-        } else {
-            println!("FAIL {program_name} deployment failed");
-            println!("  Error: {summary}");
-        }
-        return Ok(DeployResult {
-            program: program_name.to_string(),
-            status: DeployStatus::Failed,
-            detail: summary,
-            tx,
-            program_id: None,
-        });
-    }
-
-    let program_id = extract_program_id(spel_bin, binary_path);
-
-    if json {
-        // Omit absent fields entirely rather than emitting `null`. Presence
-        // implies a real value; consumers test `has("tx")` / `has("program_id")`
-        // instead of branching on null. (LEZ doesn't surface tx receipts yet,
-        // so today `tx` is always absent — keeping a guaranteed-null key would
-        // train scripts to depend on it.)
-        let mut obj = serde_json::Map::new();
-        obj.insert(
-            "status".to_string(),
-            serde_json::Value::String("submitted".to_string()),
-        );
-        obj.insert(
-            "program".to_string(),
-            serde_json::Value::String(program_name.to_string()),
-        );
-        if let Some(tx) = &tx {
-            obj.insert("tx".to_string(), serde_json::Value::String(tx.clone()));
-        }
-        if let Some(id) = &program_id {
-            obj.insert(
-                "program_id".to_string(),
-                serde_json::Value::String(id.clone()),
-            );
-        }
-        let value = serde_json::Value::Object(obj);
-        println!("{}", serde_json::to_string(&value)?);
-    } else {
-        println!("OK  {program_name} submitted");
-        println!("  Binary: {}", binary_path.display());
-        if let Some(tx) = &tx {
-            println!("  tx: {tx}");
-        }
-        print_program_id_line(&program_id);
-        println!(
-            "  Note: Program ID is computed locally; on-chain inclusion is not yet verifiable."
-        );
-    }
-
-    Ok(DeployResult {
-        program: program_name.to_string(),
-        status: DeployStatus::Submitted,
-        detail: "wallet submission command exited successfully".to_string(),
-        tx,
-        program_id,
-    })
-}
-
-/// Wall-clock cap for `spel program-id`. The CLI typically returns in
-/// milliseconds; a hung binary should not block the deploy summary.
-/// Override with `LOGOS_SCAFFOLD_SPEL_INSPECT_TIMEOUT_MS` if needed (name
-/// kept from the pre-v0.5.0 `spel inspect` era for compatibility).
-const SPEL_INSPECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
-
-/// Run the project-vendored `spel program-id <binary>` and return the risc0
-/// image ID parsed from its output. (spel v0.5.0 renamed ELF image-ID
-/// extraction from `inspect <file>` to `program-id <file>`; `inspect` now
-/// decodes account data and requires `--idl`, so the old invocation fails
-/// against the pinned spel and every deploy reported
-/// `program_id: unavailable`.) Returns `None` on any failure (binary
-/// missing, non-zero exit, output unparseable, timeout). Callers print an
-/// "unavailable" hint instead of failing the deploy — the deploy itself has
-/// already succeeded by the time this runs.
-pub(crate) fn extract_program_id(spel_bin: &Path, binary_path: &Path) -> Option<String> {
-    use std::io::Read;
-    use std::process::Stdio;
-    use std::time::Instant;
-
-    let timeout = std::env::var("LOGOS_SCAFFOLD_SPEL_INSPECT_TIMEOUT_MS")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .map(std::time::Duration::from_millis)
-        .unwrap_or(SPEL_INSPECT_TIMEOUT);
-
-    let mut child = Command::new(spel_bin)
-        .arg("program-id")
-        .arg(binary_path)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .ok()?;
-
-    let started = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return None;
-                }
-                let mut stdout = String::new();
-                if let Some(mut s) = child.stdout.take() {
-                    let _ = s.read_to_string(&mut stdout);
-                }
-                for line in stdout.lines() {
-                    if let Some((_, after)) = line.split_once(SPEL_IMAGE_ID_PREFIX) {
-                        let hex = after.trim();
-                        if !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit()) {
-                            return Some(hex.to_string());
-                        }
-                    }
-                }
-                return None;
-            }
-            Ok(None) => {
-                if started.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
-            Err(_) => return None,
-        }
-    }
-}
-
-fn print_program_id_line(program_id: &Option<String>) {
-    // Lowercase, snake_case key with 2-space indent so the same awk/grep
-    // pattern matches in single-program and multi-program plain output and
-    // mirrors the JSON key. Single canonical line per deployed program.
-    match program_id {
-        Some(id) => println!("  program_id: {id}"),
-        None => println!(
-            "  program_id: unavailable (run `logos-scaffold setup` to build the vendored spel)"
-        ),
-    }
-}
-
 /// Outcome of one program deployment attempt.
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct DeployResult {
     pub program: String,
     pub status: DeployStatus,
     pub detail: String,
-    /// Transaction identifier extracted from the wallet output, when present.
+    /// Transaction identifier, when one is reported. `spel deploy` sends
+    /// several transactions per program, so today this is always `None`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tx: Option<String>,
-    /// Locally computed risc0 image ID (the on-chain program ID), when the
-    /// vendored `spel` binary was available to compute it.
+    /// The program's on-chain address (its `program_loader` header account,
+    /// base58) — what calls address it by.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub program_id: Option<String>,
+}
+
+impl DeployResult {
+    fn failed(program: String, detail: String) -> Self {
+        Self {
+            program,
+            status: DeployStatus::Failed,
+            detail,
+            tx: None,
+            program_id: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DeployStatus {
-    Submitted,
+    Deployed,
     Failed,
 }
 
 impl DeployStatus {
     pub(crate) fn label(&self) -> &'static str {
         match self {
-            DeployStatus::Submitted => "submitted",
+            DeployStatus::Deployed => "deployed",
             DeployStatus::Failed => "failed",
         }
     }
@@ -815,7 +468,7 @@ fn is_valid_program_name(program: &str) -> bool {
 /// The search root whose `<triple>/docker/` output is scaffold's own build
 /// artefact for this project, and so earns the top discovery rank.
 ///
-/// For spel projects that is `methods/guest/target`, where `make build`
+/// For spel projects that is `guest/target`, where `make build`
 /// (`cargo risczero build`) writes. For everything else it is
 /// [`GUEST_DOCKER_TARGET_DIR`](crate::constants::GUEST_DOCKER_TARGET_DIR),
 /// which `lgs build` populates in `docker` mode and deletes in `local` mode.
@@ -995,7 +648,6 @@ fn walk_program_binaries(project_root: &Path, programs: &[String], docker_root: 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::test_support::drain_http_request;
     use std::fs;
     use tempfile::TempDir;
 
@@ -1005,95 +657,6 @@ mod tests {
 
     fn lookup_owned(root: &Path, program: &str, docker_root: &str) -> Option<PathBuf> {
         discover_program_binaries(root, &[program.to_string()], docker_root).remove(program)
-    }
-
-    /// Serve one scripted `getLastBlockId` response per incoming connection,
-    /// then stop accepting. `Some(id)` answers with a valid JSON-RPC result;
-    /// `None` answers with a 500 and no body (a transient RPC failure).
-    /// Uses the same complete-request drain as the wallet-support stub, but
-    /// extends it to a response sequence so pacing can observe heads that
-    /// advance — or reads that fail and then recover — between polls.
-    fn spawn_scripted_block_id_server(
-        responses: Vec<Option<u64>>,
-    ) -> (String, std::thread::JoinHandle<()>) {
-        use std::io::Write;
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind stub server");
-        let url = format!("http://{}", listener.local_addr().expect("local addr"));
-        let handle = std::thread::spawn(move || {
-            for response in responses {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    return;
-                };
-                drain_http_request(&mut stream);
-                let payload = match response {
-                    Some(block_id) => {
-                        let body = format!(r#"{{"jsonrpc":"2.0","result":{block_id},"id":1}}"#);
-                        format!(
-                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
-                            body.len(),
-                            body
-                        )
-                    }
-                    None => "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n"
-                        .to_string(),
-                };
-                let _ = stream.write_all(payload.as_bytes());
-                let _ = stream.flush();
-            }
-        });
-        (url, handle)
-    }
-
-    #[test]
-    fn wait_for_block_past_returns_true_once_head_advances() {
-        let (url, handle) = spawn_scripted_block_id_server(vec![Some(5), Some(5), Some(6)]);
-        let advanced =
-            wait_for_block_past(&url, 5, Duration::from_secs(10), Duration::from_millis(10));
-        assert!(advanced, "head reached 6 > 5, pacing wait must succeed");
-        handle.join().expect("server thread");
-    }
-
-    #[test]
-    fn wait_for_block_past_times_out_when_head_stalls() {
-        let (url, handle) = spawn_scripted_block_id_server(vec![Some(5); 64]);
-        let advanced = wait_for_block_past(
-            &url,
-            5,
-            Duration::from_millis(200),
-            Duration::from_millis(10),
-        );
-        assert!(
-            !advanced,
-            "stalled head must report timeout, not spin forever"
-        );
-        drop(handle); // server thread parks in accept(); do not join.
-    }
-
-    #[test]
-    fn read_head_with_retry_recovers_after_transient_failure() {
-        // Reviewer scenario (PR #241): the post-submission baseline read
-        // fails once and then recovers — pacing must keep its baseline
-        // instead of failing open (pre-fix) or aborting prematurely.
-        let (url, handle) = spawn_scripted_block_id_server(vec![None, Some(7)]);
-        let head = read_head_with_retry(&url, Duration::from_secs(10), Duration::from_millis(10));
-        assert_eq!(
-            head,
-            Some(7),
-            "one transient 500 must not lose the baseline"
-        );
-        handle.join().expect("server thread");
-    }
-
-    #[test]
-    fn read_head_with_retry_gives_up_after_deadline_of_failures() {
-        let (url, handle) = spawn_scripted_block_id_server(vec![None; 64]);
-        let head =
-            read_head_with_retry(&url, Duration::from_millis(200), Duration::from_millis(10));
-        assert_eq!(
-            head, None,
-            "persistent RPC failure must surface as no-baseline so the deploy aborts fail-closed"
-        );
-        drop(handle); // server thread parks in accept(); do not join.
     }
 
     #[test]
@@ -1110,7 +673,7 @@ mod tests {
     }
 
     /// `cargo risczero build` (spel projects, via `make build`) writes the
-    /// Docker-reproducible guest under `methods/guest/target/<triple>/docker/`.
+    /// Docker-reproducible guest under `guest/target/<triple>/docker/`.
     /// That is the binary whose ImageID *is* the ProgramId, so discovery has to
     /// find it — neither the root nor the `docker` component existed before.
     #[test]
@@ -1118,7 +681,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let bin_dir = tmp
             .path()
-            .join("methods/guest/target/riscv32im-risc0-zkvm-elf/docker");
+            .join("guest/target/riscv32im-risc0-zkvm-elf/docker");
         fs::create_dir_all(&bin_dir).unwrap();
         fs::write(bin_dir.join("my_program.bin"), b"fake").unwrap();
 
@@ -1135,7 +698,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let docker_dir = tmp
             .path()
-            .join("methods/guest/target/riscv32im-risc0-zkvm-elf/docker");
+            .join("guest/target/riscv32im-risc0-zkvm-elf/docker");
         let debug_dir = tmp
             .path()
             .join("methods/target/x/riscv32im-risc0-zkvm-elf/debug");
@@ -1158,7 +721,7 @@ mod tests {
         fs::write(
             root.join("scaffold.toml"),
             format!(
-                "[scaffold]\nversion = \"0.2.0\"\n\n[repos.lez]\nsource = \"https://example.invalid/lez.git\"\npin = \"p\"\n\n\
+                "[scaffold]\nversion = \"0.3.0\"\n\n[repos.lez]\nsource = \"https://example.invalid/lez.git\"\npin = \"p\"\n\n\
                  [repos.spel]\nsource = \"https://example.invalid/spel.git\"\npin = \"p\"\n\n[wallet]\nhome_dir = \".scaffold/wallet\"\n\n\
                  [framework]\nkind = \"{kind}\"\nversion = \"0.1.0\"\n\n[framework.idl]\n\
                  spec = \"lssa-idl/0.1.0\"\npath = \"idl\"\n"
@@ -1187,7 +750,7 @@ mod tests {
             b"fresh-release",
         );
         plant(
-            "methods/guest/target/riscv32im-risc0-zkvm-elf/docker",
+            "guest/target/riscv32im-risc0-zkvm-elf/docker",
             b"spel-make-build",
         );
         let programs = ["my_program".to_string()];
@@ -1203,7 +766,7 @@ mod tests {
         assert_eq!(
             fs::read(&picked).unwrap(),
             b"fresh-release",
-            "a default project must not ship a docker/ leftover from methods/guest/target: {}",
+            "a default project must not ship a docker/ leftover from guest/target: {}",
             picked.display()
         );
 
@@ -1269,7 +832,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let stale_spel_style = tmp
             .path()
-            .join("methods/guest/target/riscv32im-risc0-zkvm-elf/docker");
+            .join("guest/target/riscv32im-risc0-zkvm-elf/docker");
         let stale_scaffold_docker = tmp
             .path()
             .join(crate::constants::GUEST_DOCKER_TARGET_DIR)

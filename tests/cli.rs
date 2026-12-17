@@ -26,14 +26,13 @@ use common::test_node::{
 
 const VALID_ACCOUNT_ID: &str = "6iArKUXxhUJqS7kCaPNhwMWt3ro71PDyBj7jwAyE2VQV";
 const VALID_PUBLIC_ADDRESS: &str = "Public/6iArKUXxhUJqS7kCaPNhwMWt3ro71PDyBj7jwAyE2VQV";
-const DEFAULT_WALLET_PASSWORD: &str = "logos-scaffold-v0";
 const GUEST_BIN_REL_PATH: &str =
     "target/riscv-guest/example_program_deployment_methods/example_program_deployment_programs/riscv32im-risc0-zkvm-elf/release";
 
 /// Minimal valid `scaffold.toml` content for tests that only need the project
 /// context to exist (no basecamp section).
 const MINIMAL_SCAFFOLD_TOML: &str = r#"[scaffold]
-version = "0.2.0"
+version = "0.3.0"
 cache_root = "cache"
 
 [repos.lez]
@@ -51,11 +50,6 @@ home_dir = ".scaffold/wallet"
 
 [framework]
 kind = "default"
-version = "0.1.0"
-
-[framework.idl]
-spec = "lssa-idl/0.1.0"
-path = "idl"
 
 [localnet]
 port = 3040
@@ -128,14 +122,14 @@ fn localnet_reset_dry_run_prints_plan_without_mutations() {
         .success()
         .stdout(
             predicate::str::contains("dry-run: localnet reset")
-                .and(predicate::str::contains("planned: delete sequencer DB")),
+                .and(predicate::str::contains("planned: delete sequencer home")),
         );
 
-    let rocksdb = lez_path.join("rocksdb");
+    let home = temp.path().join(".scaffold/localnet/home");
     assert!(
-        !rocksdb.exists(),
-        "dry-run must not create or require rocksdb at {}",
-        rocksdb.display()
+        !home.exists(),
+        "dry-run must not create the sequencer home at {}",
+        home.display()
     );
 }
 
@@ -197,7 +191,9 @@ fn wallet_passthrough_works_with_leading_quiet_flag() {
         .arg("list")
         .assert()
         .success()
-        .stdout(predicate::str::contains("Preconfigured Public/"));
+        .stdout(predicate::str::contains(
+            "/ Public/8zxWNm1qh6FLsJpVBuDxdxcTm55qHPgFEdqJpPVu1fuy",
+        ));
 
     Command::new(assert_cmd::cargo::cargo_bin!("logos-scaffold"))
         .current_dir(temp.path())
@@ -228,7 +224,9 @@ fn wallet_passthrough_accepts_quiet_between_subcommand_and_separator() {
         .arg("list")
         .assert()
         .success()
-        .stdout(predicate::str::contains("Preconfigured Public/"));
+        .stdout(predicate::str::contains(
+            "/ Public/8zxWNm1qh6FLsJpVBuDxdxcTm55qHPgFEdqJpPVu1fuy",
+        ));
     let stdout = String::from_utf8_lossy(&assert.get_output().stdout).into_owned();
     assert!(
         !stdout.contains("$ "),
@@ -1108,13 +1106,17 @@ fn localnet_start_fails_when_process_exits_before_ready() {
     let temp = tempdir().expect("tempdir");
     let lez_path = temp.path().join("lez");
     let sequencer_bin = lez_path.join("target/release/sequencer_service");
-    let config_path = lez_path.join("sequencer/service/configs/debug/sequencer_config.json");
+    let config_path = lez_path.join("lez/sequencer/service/networks/local.json");
     let localnet_port = unused_local_port();
     fs::create_dir_all(sequencer_bin.parent().expect("parent")).expect("create dirs");
     fs::create_dir_all(config_path.parent().expect("parent")).expect("create config dir");
-    fs::write(&config_path, format!(r#"{{"port": {localnet_port}}}"#))
-        .expect("write sequencer config");
-    fs::write(&sequencer_bin, "#!/bin/sh\nexit 1\n").expect("write fake sequencer");
+    fs::write(&config_path, r#"{"genesis": {"actions": []}}"#).expect("write network config");
+    // `setup` succeeds (it only writes the home); `start` dies at once.
+    fs::write(
+        &sequencer_bin,
+        "#!/bin/sh\nif [ \"$1\" = setup ]; then mkdir -p \"$2\" && echo '{}' > \"$2/sequencer_config.json\"; exit 0; fi\nexit 1\n",
+    )
+    .expect("write fake sequencer");
 
     #[cfg(unix)]
     {
@@ -1138,7 +1140,7 @@ fn localnet_start_fails_when_process_exits_before_ready() {
         .failure()
         .stderr(
             predicate::str::contains("sequencer process exited before becoming ready")
-                .or(predicate::str::contains("localnet start timed out after")),
+                .or(predicate::str::contains("localnet start timed out")),
         )
         // The fake sequencer above exits before writing a line, so the printed
         // tail is `<no log output yet>` — the shape this failure takes in the
@@ -1154,173 +1156,91 @@ fn localnet_start_fails_when_process_exits_before_ready() {
     );
 }
 
-/// The LEZ sequencer binds 0.0.0.0 by default and its RPC has no caller auth, so localnet
-/// asks for loopback, but only when the pinned sequencer advertises `--listen-address`
-/// (older pins would exit on the unknown flag).
-#[cfg(unix)]
+/// A sequencer that is still replaying its chain keeps logging; `--timeout-sec`
+/// bounds silence, not the whole start, so a replay longer than it is waited
+/// for (and announced) instead of killed.
 #[test]
-fn localnet_start_binds_loopback_only_where_the_sequencer_supports_it() {
-    use std::os::unix::fs::PermissionsExt;
-
-    for supports in [true, false] {
-        let temp = tempdir().expect("tempdir");
-        let lez_path = temp.path().join("lez");
-        let sequencer_bin = lez_path.join("target/release/sequencer_service");
-        let config_path = lez_path.join("sequencer/service/configs/debug/sequencer_config.json");
-        let args_log = temp.path().join("sequencer-args.log");
-        let localnet_port = unused_local_port();
-        fs::create_dir_all(sequencer_bin.parent().expect("parent")).expect("create dirs");
-        fs::create_dir_all(config_path.parent().expect("parent")).expect("create config dir");
-        fs::write(&config_path, r#"{"port": 3040}"#).expect("write sequencer config");
-
-        let help = if supports {
-            "Options:\n  -p, --port <PORT>\n      --listen-address <LISTEN_ADDRESS>"
-        } else {
-            "Options:\n  -p, --port <PORT>"
-        };
-        fs::write(
-            &sequencer_bin,
-            format!(
-                "#!/bin/sh\nif [ \"$1\" = --help ]; then printf '%s\\n' '{}'; exit 0; fi\nprintf '%s\\n' \"$@\" > '{}'\nexec python3 -m http.server {localnet_port} --bind 127.0.0.1\n",
-                help.replace('\n', "' '"),
-                args_log.display(),
-            ),
-        )
-        .expect("write fake sequencer");
-        fs::set_permissions(&sequencer_bin, fs::Permissions::from_mode(0o755)).expect("chmod");
-        write_scaffold_toml_with_localnet(temp.path(), &lez_path, Some(localnet_port), Some(false));
-
-        let run = |sub: &str| {
-            let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("logos-scaffold"));
-            cmd.current_dir(temp.path()).arg("localnet").arg(sub);
-            if sub == "start" {
-                cmd.args(["--timeout-sec", "10"]);
-            }
-            cmd.assert().success();
-        };
-        run("start");
-        let args = fs::read_to_string(&args_log).expect("read args log");
-        run("stop");
-
-        let lines: Vec<&str> = args.lines().collect();
-        let has_pair = lines
-            .windows(2)
-            .any(|w| w == ["--listen-address", "127.0.0.1"]);
-        assert_eq!(
-            has_pair, supports,
-            "supports={supports}: sequencer args were {lines:?}"
-        );
-    }
-}
-
-#[test]
-fn localnet_start_patches_config_and_uses_configured_port() {
+fn localnet_start_waits_for_a_sequencer_that_is_still_replaying() {
     let temp = tempdir().expect("tempdir");
+    setup_test_node_project(temp.path());
     let lez_path = temp.path().join("lez");
-    let sequencer_bin = lez_path.join("target/release/sequencer_service");
-    let config_path = lez_path.join("sequencer/service/configs/debug/sequencer_config.json");
-    let args_log = temp.path().join("sequencer-args.log");
-    let env_log = temp.path().join("sequencer-env.log");
     let localnet_port = unused_local_port();
-
-    fs::create_dir_all(sequencer_bin.parent().expect("parent")).expect("create dirs");
-    fs::create_dir_all(config_path.parent().expect("parent")).expect("create config dir");
-    fs::write(&config_path, r#"{"port": 3040}"#).expect("write sequencer config");
-
-    // Fake sequencer: reads port from sequencer_config.json (like the real one),
-    // logs args and env for assertions.
-    fs::write(
-        &sequencer_bin,
-        format!(
-            "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$@\" > '{}'\nprintf '%s' \"${{RISC0_DEV_MODE:-}}\" > '{}'\nport=$(python3 -c \"import json,sys; print(json.load(open(sys.argv[1]))['port'])\" \"$1\")\nexec python3 -m http.server \"$port\" --bind 127.0.0.1\n",
-            args_log.display(),
-            env_log.display(),
-        ),
-    )
-    .expect("write fake sequencer");
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&sequencer_bin)
-            .expect("metadata")
-            .permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&sequencer_bin, perms).expect("chmod");
-    }
-
     write_scaffold_toml_with_localnet(temp.path(), &lez_path, Some(localnet_port), Some(false));
 
     Command::new(assert_cmd::cargo::cargo_bin!("logos-scaffold"))
         .current_dir(temp.path())
-        .arg("localnet")
-        .arg("start")
-        .arg("--timeout-sec")
-        .arg("5")
+        .env("STUB_REPLAY_SECS", "7")
+        .args(["localnet", "start", "--timeout-sec", "2"])
         .assert()
         .success()
+        .stdout(predicate::str::contains("sequencer is replaying its chain"))
         .stdout(predicate::str::contains("localnet ready"));
 
     Command::new(assert_cmd::cargo::cargo_bin!("logos-scaffold"))
         .current_dir(temp.path())
-        .arg("localnet")
-        .arg("stop")
+        .args(["localnet", "stop"])
+        .assert()
+        .success();
+}
+
+#[test]
+fn localnet_start_sets_up_a_project_home_and_serves_the_configured_port_on_loopback() {
+    let temp = tempdir().expect("tempdir");
+    let fixtures = setup_test_node_project(temp.path());
+    let lez_path = temp.path().join("lez");
+    let localnet_port = unused_local_port();
+    write_scaffold_toml_with_localnet(temp.path(), &lez_path, Some(localnet_port), Some(false));
+    let vendored_before = fs::read_to_string(&fixtures.config_path).expect("read network config");
+
+    Command::new(assert_cmd::cargo::cargo_bin!("logos-scaffold"))
+        .current_dir(temp.path())
+        .args(["localnet", "start", "--timeout-sec", "10"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("localnet ready"));
+    let observation: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(&fixtures.sequencer_observation_path).expect("observation"),
+    )
+    .expect("parse observation");
+    Command::new(assert_cmd::cargo::cargo_bin!("logos-scaffold"))
+        .current_dir(temp.path())
+        .args(["localnet", "stop"])
         .assert()
         .success();
 
-    // The vendored config in the lez checkout must be left untouched.
-    // Regression for #114: in-place mutation broke `git_clean(lez)` and
-    // silently disabled the cache-repo auto-reclone safety net.
-    let vendored_after = fs::read_to_string(&config_path).expect("read vendored config");
-    let vendored_json: serde_json::Value =
-        serde_json::from_str(&vendored_after).expect("parse vendored config");
-    assert_eq!(
-        vendored_json["port"],
-        serde_json::Value::Number(3040.into()),
-        "vendored sequencer_config.json must not be mutated, got: {vendored_after}"
+    // `[localnet].port` reaches the sequencer, on loopback (its RPC has no
+    // caller auth).
+    let args: Vec<&str> = observation["args"]
+        .as_array()
+        .expect("args")
+        .iter()
+        .filter_map(|a| a.as_str())
+        .collect();
+    let listen = format!("127.0.0.1:{localnet_port}");
+    assert!(
+        args.windows(2)
+            .any(|w| w == ["--rpc-listen-address", listen.as_str()]),
+        "sequencer args were {args:?}"
     );
 
-    // The patched copy lives under the project's `.scaffold/state/`. Resolve
-    // symlinks so the comparison against the sequencer-recorded path matches
-    // on macOS, where `/var` is a symlink to `/private/var` and `current_dir`
-    // inside the CLI returns the canonical form.
-    let patched_path = temp
+    // The chain lives in the project, set up from LEZ's local network config
+    // with fast blocks and gossip off; the LEZ checkout is left untouched.
+    let home = temp
         .path()
-        .join(".scaffold/state/sequencer_config.json")
+        .join(".scaffold/localnet/home")
         .canonicalize()
-        .expect("canonicalize patched config path");
-    let patched_config = fs::read_to_string(&patched_path).expect("read patched config");
-    let config_json: serde_json::Value =
-        serde_json::from_str(&patched_config).expect("parse patched config");
+        .expect("home exists");
+    assert_eq!(args.get(1).copied(), Some(home.to_str().unwrap()));
+    let config: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(home.join("sequencer_config.json")).expect("home config"),
+    )
+    .expect("parse home config");
+    assert_eq!(config["block_create_timeout"], "2s");
+    assert!(config.get("gossip").is_none(), "{config}");
     assert_eq!(
-        config_json["port"],
-        serde_json::Value::Number(localnet_port.into()),
-        "expected port in patched sequencer_config.json to be {localnet_port}, got: {patched_config}"
+        fs::read_to_string(&fixtures.config_path).expect("read network config"),
+        vendored_before
     );
-    assert_eq!(
-        config_json["max_block_size"],
-        serde_json::Value::String("8 MiB".to_string()),
-        "expected max_block_size in patched sequencer_config.json to be widened so multi-program deploys fit, got: {patched_config}"
-    );
-
-    // The sequencer must have been invoked with the absolute path to the
-    // patched copy, not the in-repo relative path.
-    let args = fs::read_to_string(&args_log).expect("read args log");
-    assert!(
-        args.lines()
-            .any(|line| line == patched_path.to_string_lossy()),
-        "expected sequencer to receive patched config path {}, got args: {args}",
-        patched_path.display()
-    );
-
-    // Verify --port was NOT passed as a CLI arg
-    assert!(
-        !args.contains("--port"),
-        "expected --port NOT to appear in sequencer args, got: {args}"
-    );
-
-    let env = fs::read_to_string(&env_log).expect("read env log");
-    assert_eq!(env, "0", "expected risc0 dev mode override to be passed");
 }
 
 #[cfg(unix)]
@@ -1359,11 +1279,10 @@ fn test_node_start_patches_block_timing_flags() {
 #[test]
 fn test_node_start_accepts_a_relative_project_path() {
     let temp = tempdir().expect("tempdir");
-    let fixtures = setup_test_node_project(temp.path());
+    setup_test_node_project(temp.path());
 
     let out = Command::new(assert_cmd::cargo::cargo_bin!("logos-scaffold"))
         .current_dir(temp.path())
-        .env("LOGOS_BLOCKCHAIN_CIRCUITS", &fixtures.circuits_path)
         .args([
             "test-node",
             "start",
@@ -1390,7 +1309,10 @@ fn test_node_start_accepts_a_relative_project_path() {
         home.is_absolute(),
         "sequencer home must be absolute, got {home:?}"
     );
-    assert_eq!(home, state_dir);
+    assert_eq!(
+        home,
+        state_dir.join("home").canonicalize().expect("home exists")
+    );
 
     Command::new(assert_cmd::cargo::cargo_bin!("logos-scaffold"))
         .current_dir(temp.path())
@@ -1479,7 +1401,6 @@ fn test_node_run_stdout_is_exactly_the_child_output() {
 
     let out = Command::new(assert_cmd::cargo::cargo_bin!("logos-scaffold"))
         .current_dir(temp.path())
-        .env("LOGOS_BLOCKCHAIN_CIRCUITS", &fixtures.circuits_path)
         .args(["test-node", "run", "--timeout-sec", "5", "--"])
         .arg(&fixtures.python_path)
         .args(["-c", "print('child-output')"])
@@ -1537,7 +1458,6 @@ fn test_node_run_forwards_child_exit_status_with_block_timing_flags() {
 
     Command::new(assert_cmd::cargo::cargo_bin!("logos-scaffold"))
         .current_dir(temp.path())
-        .env("LOGOS_BLOCKCHAIN_CIRCUITS", &fixtures.circuits_path)
         .arg("test-node")
         .arg("run")
         .arg("--block-create-timeout-ms")
@@ -1671,8 +1591,9 @@ fn wallet_list_proxies_account_list() {
         .assert()
         .success()
         .stdout(
-            predicate::str::contains("account list")
-                .and(predicate::str::contains("Preconfigured Public/")),
+            predicate::str::contains("account list").and(predicate::str::contains(
+                "/ Public/8zxWNm1qh6FLsJpVBuDxdxcTm55qHPgFEdqJpPVu1fuy",
+            )),
         );
 }
 
@@ -1695,10 +1616,10 @@ fn wallet_list_json_emits_structured_envelope() {
         .get("accounts")
         .and_then(|v| v.as_array())
         .expect("accounts array");
-    assert_eq!(accounts.len(), 2, "stub lists two accounts: {stdout}");
+    assert_eq!(accounts.len(), 1, "stub lists one account: {stdout}");
     assert!(accounts.iter().any(|a| a
         .as_str()
-        .is_some_and(|s| s.contains("Preconfigured Public/"))));
+        .is_some_and(|s| s.contains("/ Public/8zxWNm1qh6FLsJpVBuDxdxcTm55qHPgFEdqJpPVu1fuy"))));
 }
 
 #[test]
@@ -1732,7 +1653,7 @@ fn wallet_topup_json_dry_run_is_structured() {
         .is_some_and(|s| s.contains("Public/")));
     assert_eq!(
         value.get("method").and_then(|v| v.as_str()),
-        Some("pinata faucet claim")
+        Some("dev funder transfer")
     );
     // Stable schema: `tx` key is always present (null for a dry run).
     assert!(value.get("tx").is_some_and(serde_json::Value::is_null));
@@ -1764,8 +1685,8 @@ fn wallet_topup_json_success_reports_tx() {
     );
     assert_eq!(
         value.get("tx").and_then(|v| v.as_str()),
-        Some("pinata-topup-hash"),
-        "stub emits tx_hash=pinata-topup-hash"
+        Some("topup-hash"),
+        "stub emits tx_hash=topup-hash"
     );
     // stdout must be a single clean JSON object — no `$ <cmd>` echo lines.
     assert!(
@@ -1808,7 +1729,7 @@ fn wallet_topup_json_connectivity_failure_categorizes_reason() {
         .is_some_and(|s| s.contains("Public/")));
     assert_eq!(
         value.get("method").and_then(|v| v.as_str()),
-        Some("pinata faucet claim")
+        Some("dev funder transfer")
     );
     assert_eq!(
         value.get("network").and_then(|v| v.as_str()),
@@ -1832,8 +1753,9 @@ fn wallet_passthrough_account_list_works() {
         .assert()
         .success()
         .stdout(
-            predicate::str::contains("account list")
-                .and(predicate::str::contains("Preconfigured Public/")),
+            predicate::str::contains("account list").and(predicate::str::contains(
+                "/ Public/8zxWNm1qh6FLsJpVBuDxdxcTm55qHPgFEdqJpPVu1fuy",
+            )),
         );
 }
 
@@ -1859,9 +1781,11 @@ fn wallet_topup_dry_run_planned_network_uses_localnet_port_without_wallet_sequen
     let lez_path = temp.path().join("lez");
     fs::create_dir_all(&lez_path).expect("create lez path");
     write_wallet_stub(&lez_path);
+    write_spel_stub(&temp.path().join("spel"));
     let port = unused_local_port();
     write_scaffold_toml_with_localnet(temp.path(), &lez_path, Some(port), Some(true));
     write_wallet_config(temp.path(), None);
+    write_default_wallet(temp.path(), VALID_PUBLIC_ADDRESS);
 
     Command::new(assert_cmd::cargo::cargo_bin!("logos-scaffold"))
         .current_dir(temp.path())
@@ -1881,11 +1805,11 @@ fn wallet_topup_dry_run_planned_network_uses_localnet_port_without_wallet_sequen
 /// rather than fall back to `[localnet] port`, or every probe and hint names
 /// the wrong host (the DEPLOY-006/WALLET-004 regression).
 #[test]
-fn wallet_topup_dry_run_planned_network_follows_nested_v024_sequencer_addr() {
+fn wallet_topup_dry_run_planned_network_follows_the_wallet_config() {
     let temp = tempdir().expect("tempdir");
     setup_wallet_project(temp.path(), None);
     let port = unused_local_port();
-    write_wallet_config_nested(temp.path(), &format!("http://127.0.0.1:{port}"));
+    write_wallet_config(temp.path(), Some(&format!("http://127.0.0.1:{port}")));
 
     Command::new(assert_cmd::cargo::cargo_bin!("logos-scaffold"))
         .current_dir(temp.path())
@@ -1901,34 +1825,8 @@ fn wallet_topup_dry_run_planned_network_follows_nested_v024_sequencer_addr() {
         )));
 }
 
-/// The v0.2.4 wallet reports a dead sequencer only as `Failed to find
-/// leader`. With the nested address pointing at a port nobody listens on,
-/// topup must print the reachability hint naming that address — not the
-/// default `[localnet] port` one.
 #[test]
-fn wallet_topup_leader_failure_hint_names_nested_v024_sequencer_addr() {
-    let temp = tempdir().expect("tempdir");
-    setup_wallet_project(temp.path(), None);
-    let port = unused_local_port();
-    let addr = format!("http://127.0.0.1:{port}");
-    write_wallet_config_nested(temp.path(), &addr);
-
-    Command::new(assert_cmd::cargo::cargo_bin!("logos-scaffold"))
-        .current_dir(temp.path())
-        .env("TOPUP_FAIL_LEADER", "1")
-        .arg("wallet")
-        .arg("topup")
-        .arg("--address")
-        .arg(VALID_PUBLIC_ADDRESS)
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains(format!(
-            "sequencer appears unavailable at {addr}"
-        )));
-}
-
-#[test]
-fn wallet_topup_dry_run_renders_pinata_claim_command() {
+fn wallet_topup_dry_run_renders_the_dev_funder_transfer() {
     let temp = tempdir().expect("tempdir");
     setup_wallet_project(temp.path(), Some("http://127.0.0.1:3040"));
 
@@ -1944,18 +1842,19 @@ fn wallet_topup_dry_run_renders_pinata_claim_command() {
         .stdout(
             predicate::str::contains("dry-run: wallet topup command will not be executed")
                 .and(predicate::str::contains(
-                    "planned preflight: check destination wallet initialization",
+                    "planned preflight: import the dev funder key",
                 ))
-                .and(predicate::str::contains("auth-transfer init --account-id"))
-                .and(predicate::str::contains("pinata claim --to"))
                 .and(predicate::str::contains(
-                    "planned method: pinata faucet claim",
+                    "auth-transfer send --from Public/7VDm7YRPvimbZgCzuFqCGf6RwPsTV3XY5W9DzT71oain",
+                ))
+                .and(predicate::str::contains(
+                    "planned method: dev funder transfer",
                 )),
         );
 }
 
 #[test]
-fn wallet_topup_runs_pinata_claim_with_explicit_address() {
+fn wallet_topup_transfers_from_the_dev_funder_to_an_explicit_address() {
     let temp = tempdir().expect("tempdir");
     setup_wallet_project(temp.path(), Some("http://127.0.0.1:3040"));
 
@@ -1968,90 +1867,9 @@ fn wallet_topup_runs_pinata_claim_with_explicit_address() {
         .assert()
         .success()
         .stdout(
-            predicate::str::contains("pinata claim --to Public/")
+            predicate::str::contains("auth-transfer send --from Public/7VDm7YRPvimbZgCzuFqCGf6RwPsTV3XY5W9DzT71oain --to Public/")
                 .and(predicate::str::contains("wallet topup complete")),
         );
-}
-
-#[test]
-fn wallet_topup_initializes_when_account_uninitialized_before_pinata() {
-    let temp = tempdir().expect("tempdir");
-    setup_wallet_project(temp.path(), Some("http://127.0.0.1:3040"));
-
-    let assert = Command::new(assert_cmd::cargo::cargo_bin!("logos-scaffold"))
-        .current_dir(temp.path())
-        .env("TOPUP_ACCOUNT_STATE", "uninitialized")
-        .env("TOPUP_GUARD_REQUIRE_INIT", "1")
-        .arg("wallet")
-        .arg("topup")
-        .arg("--address")
-        .arg(VALID_PUBLIC_ADDRESS)
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("wallet topup complete"));
-
-    let stdout = String::from_utf8(assert.get_output().stdout.clone()).expect("utf8 stdout");
-    let init_pos = stdout
-        .find("auth-transfer init --account-id Public/")
-        .expect("init command should be present");
-    let pinata_pos = stdout
-        .find("pinata claim --to Public/")
-        .expect("pinata command should be present");
-    assert!(
-        init_pos < pinata_pos,
-        "auth-transfer init must run before pinata claim, got output:\n{stdout}"
-    );
-}
-
-#[test]
-fn wallet_topup_skips_init_when_account_already_initialized() {
-    let temp = tempdir().expect("tempdir");
-    setup_wallet_project(temp.path(), Some("http://127.0.0.1:3040"));
-
-    let assert = Command::new(assert_cmd::cargo::cargo_bin!("logos-scaffold"))
-        .current_dir(temp.path())
-        .env("TOPUP_ACCOUNT_STATE", "initialized")
-        .arg("wallet")
-        .arg("topup")
-        .arg("--address")
-        .arg(VALID_PUBLIC_ADDRESS)
-        .assert()
-        .success();
-
-    let stdout = String::from_utf8(assert.get_output().stdout.clone()).expect("utf8 stdout");
-    assert!(
-        !stdout.contains("auth-transfer init --account-id"),
-        "init command must not run for initialized accounts, got output:\n{stdout}"
-    );
-    assert!(
-        stdout.contains("pinata claim --to Public/"),
-        "pinata claim should still run, got output:\n{stdout}"
-    );
-}
-
-#[test]
-fn wallet_topup_preflight_failure_blocks_pinata() {
-    let temp = tempdir().expect("tempdir");
-    setup_wallet_project(temp.path(), Some("http://127.0.0.1:3040"));
-
-    let assert = Command::new(assert_cmd::cargo::cargo_bin!("logos-scaffold"))
-        .current_dir(temp.path())
-        .env("TOPUP_PREFLIGHT_FAIL", "1")
-        .arg("wallet")
-        .arg("topup")
-        .arg("--address")
-        .arg(VALID_PUBLIC_ADDRESS)
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains(
-            "wallet topup failed while checking account initialization",
-        ));
-
-    let stdout = String::from_utf8(assert.get_output().stdout.clone()).expect("utf8 stdout");
-    assert!(
-        !stdout.contains("pinata claim --to"),
-        "pinata must not run when preflight fails, got output:\n{stdout}"
-    );
 }
 
 #[test]
@@ -2063,23 +1881,6 @@ fn wallet_topup_uses_password_env_override() {
         .current_dir(temp.path())
         .env("EXPECT_PASSWORD", "override-pass")
         .env("LOGOS_SCAFFOLD_WALLET_PASSWORD", "override-pass")
-        .arg("wallet")
-        .arg("topup")
-        .arg("--address")
-        .arg(VALID_PUBLIC_ADDRESS)
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("wallet topup complete"));
-}
-
-#[test]
-fn wallet_topup_falls_back_to_default_password_when_env_missing() {
-    let temp = tempdir().expect("tempdir");
-    setup_wallet_project(temp.path(), Some("http://127.0.0.1:3040"));
-
-    Command::new(assert_cmd::cargo::cargo_bin!("logos-scaffold"))
-        .current_dir(temp.path())
-        .env("EXPECT_PASSWORD", DEFAULT_WALLET_PASSWORD)
         .arg("wallet")
         .arg("topup")
         .arg("--address")
@@ -2109,13 +1910,14 @@ fn wallet_topup_uses_default_wallet_when_address_is_omitted() {
         .arg("topup")
         .assert()
         .success()
-        .stdout(predicate::str::contains("pinata claim --to Public/"));
+        .stdout(predicate::str::contains("auth-transfer send --from Public/7VDm7YRPvimbZgCzuFqCGf6RwPsTV3XY5W9DzT71oain --to Public/"));
 }
 
 #[test]
 fn wallet_topup_errors_when_address_and_default_are_missing() {
     let temp = tempdir().expect("tempdir");
     setup_wallet_project(temp.path(), Some("http://127.0.0.1:3040"));
+    fs::remove_file(temp.path().join(".scaffold/state/wallet.state")).expect("drop default");
 
     Command::new(assert_cmd::cargo::cargo_bin!("logos-scaffold"))
         .current_dir(temp.path())
@@ -2170,61 +1972,6 @@ fn wallet_topup_shows_sequencer_hint_on_connectivity_failure() {
 }
 
 #[test]
-fn wallet_topup_init_connectivity_failure_shows_sequencer_hint() {
-    let temp = tempdir().expect("tempdir");
-    setup_wallet_project(temp.path(), Some("http://127.0.0.1:3040"));
-
-    let assert = Command::new(assert_cmd::cargo::cargo_bin!("logos-scaffold"))
-        .current_dir(temp.path())
-        .env("TOPUP_ACCOUNT_STATE", "uninitialized")
-        .env("TOPUP_INIT_FAIL_CONNECT", "1")
-        .arg("wallet")
-        .arg("topup")
-        .arg("--address")
-        .arg(VALID_PUBLIC_ADDRESS)
-        .assert()
-        .failure()
-        .stderr(
-            predicate::str::contains("sequencer appears unavailable")
-                .and(predicate::str::contains("logos-scaffold localnet start"))
-                .and(predicate::str::contains("Another project's sequencer")),
-        );
-
-    let stdout = String::from_utf8(assert.get_output().stdout.clone()).expect("utf8 stdout");
-    assert!(
-        !stdout.contains("pinata claim --to"),
-        "pinata must not run when init fails with connectivity error, got output:\n{stdout}"
-    );
-}
-
-#[test]
-fn wallet_topup_continues_when_init_reports_already_initialized() {
-    let temp = tempdir().expect("tempdir");
-    setup_wallet_project(temp.path(), Some("http://127.0.0.1:3040"));
-
-    let assert = Command::new(assert_cmd::cargo::cargo_bin!("logos-scaffold"))
-        .current_dir(temp.path())
-        .env("TOPUP_ACCOUNT_STATE", "uninitialized")
-        .env("TOPUP_INIT_FAIL_ALREADY", "1")
-        .arg("wallet")
-        .arg("topup")
-        .arg("--address")
-        .arg(VALID_PUBLIC_ADDRESS)
-        .assert()
-        .success()
-        .stdout(
-            predicate::str::contains("destination already initialized; continuing")
-                .and(predicate::str::contains("wallet topup complete")),
-        );
-
-    let stdout = String::from_utf8(assert.get_output().stdout.clone()).expect("utf8 stdout");
-    assert!(
-        stdout.contains("pinata claim --to Public/"),
-        "pinata should run after tolerated init race, got output:\n{stdout}"
-    );
-}
-
-#[test]
 fn wallet_topup_timeout_exits_non_zero_with_pending_status() {
     // C3: confirmation timeout means we don't actually know whether the
     // submission landed. Surface that to the agent via a non-zero exit and
@@ -2258,7 +2005,7 @@ fn wallet_topup_timeout_with_transport_token_reports_pending_not_connectivity() 
     //
     // `sequencer_connectivity_failure` no longer excludes the confirmation
     // phrase itself, so the ONLY thing keeping this correct is the check
-    // ordering at the pinata-claim site (is_confirmation_timeout_failure before
+    // ordering at the transfer site (is_confirmation_timeout_failure before
     // the connectivity check). Reverting that order makes this fail: the
     // connectivity classifier matches "connection refused" and prints
     // "sequencer appears unavailable" instead, dropping the pending tx id.
@@ -2277,7 +2024,7 @@ fn wallet_topup_timeout_with_transport_token_reports_pending_not_connectivity() 
         .stderr(
             predicate::str::contains("wallet topup submitted, but confirmation timed out")
                 .and(predicate::str::contains("status: pending"))
-                .and(predicate::str::contains("Tx: pinata-topup-hash"))
+                .and(predicate::str::contains("Tx: topup-hash"))
                 .and(predicate::str::contains("sequencer appears unavailable").not()),
         );
 }
@@ -2371,10 +2118,7 @@ fn deploy_single_program_submits_successfully() {
         .assert()
         .success()
         .stdout(
-            predicate::str::contains("OK  hello submitted")
-                .and(predicate::str::contains(
-                    "Submission confirmed by wallet exit status",
-                ))
+            predicate::str::contains("OK  hello deployed")
                 .and(predicate::str::contains("Succeeded: 1"))
                 .and(predicate::str::contains("Failed: 0"))
                 .and(predicate::str::contains("reachability probe failed").not()),
@@ -2397,7 +2141,7 @@ fn deploy_uses_password_env_override() {
         .arg("hello")
         .assert()
         .success()
-        .stdout(predicate::str::contains("OK  hello submitted"));
+        .stdout(predicate::str::contains("OK  hello deployed"));
 }
 
 #[test]
@@ -2416,10 +2160,7 @@ fn deploy_missing_binary_shows_build_hint() {
         .stdout(
             predicate::str::contains("missing binary")
                 .and(predicate::str::contains("logos-scaffold build"))
-                // Nothing was submitted, so the "submission confirmed by wallet exit status"
-                // note would contradict the `Succeeded: 0` summary under it.
-                .and(predicate::str::contains("Succeeded: 0"))
-                .and(predicate::str::contains("Submission confirmed").not()),
+                .and(predicate::str::contains("Succeeded: 0")),
         );
 }
 
@@ -2440,7 +2181,7 @@ fn deploy_continues_and_summarizes_mixed_results() {
         .assert()
         .failure()
         .stdout(
-            predicate::str::contains("OK  alpha submitted")
+            predicate::str::contains("OK  alpha deployed")
                 .and(predicate::str::contains("FAIL beta deployment failed"))
                 .and(predicate::str::contains("Succeeded: 1"))
                 .and(predicate::str::contains("Failed: 1")),
@@ -2453,9 +2194,11 @@ fn deploy_preflight_targets_localnet_port_when_wallet_omits_sequencer_addr() {
     let lez_path = temp.path().join("lez");
     fs::create_dir_all(&lez_path).expect("create lez path");
     write_wallet_stub(&lez_path);
+    write_spel_stub(&temp.path().join("spel"));
     let port = unused_local_port();
     write_scaffold_toml_with_localnet(temp.path(), &lez_path, Some(port), Some(true));
     write_wallet_config(temp.path(), None);
+    write_default_wallet(temp.path(), VALID_PUBLIC_ADDRESS);
     write_guest_program(temp.path(), "hello");
     write_guest_binary(temp.path(), "hello");
 
@@ -2576,7 +2319,7 @@ fn deploy_prints_program_id_from_vendored_spel() {
         .assert()
         .success()
         .stdout(
-            predicate::str::contains("OK  hello submitted").and(predicate::str::contains(format!(
+            predicate::str::contains("OK  hello deployed").and(predicate::str::contains(format!(
                 "  program_id: {expected}"
             ))),
         );
@@ -2614,47 +2357,6 @@ fn deploy_plain_output_has_single_program_id_line_per_program() {
 }
 
 #[test]
-fn deploy_aborts_remaining_programs_when_head_stalls() {
-    // PR #241 review: a pacing timeout must gate the next submission.
-    // Continuing unpaced after a stalled head can batch the remaining ELFs
-    // into one block and recreate the fatal oversized-inscription sequencer
-    // crash, so the deploy aborts fail-closed: first program submitted,
-    // every remaining program marked failed, non-zero exit.
-    let temp = tempdir().expect("tempdir");
-    let rpc = RpcStub::start_stalled();
-    setup_wallet_project(temp.path(), Some(&rpc.url));
-    write_guest_program(temp.path(), "alpha");
-    write_guest_program(temp.path(), "beta");
-    write_guest_binary(temp.path(), "alpha");
-    write_guest_binary(temp.path(), "beta");
-
-    let output = Command::new(assert_cmd::cargo::cargo_bin!("logos-scaffold"))
-        .current_dir(temp.path())
-        .env("LOGOS_SCAFFOLD_DEPLOY_PACING_TIMEOUT_MS", "200")
-        .arg("deploy")
-        .output()
-        .expect("run deploy against a stalled head");
-
-    assert!(
-        !output.status.success(),
-        "a pacing abort must exit non-zero"
-    );
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        stdout.contains("OK  alpha submitted"),
-        "first program must be submitted before the stall is detected:\n{stdout}"
-    );
-    assert!(
-        stdout.contains("FAIL beta not submitted") && stdout.contains("deploy pacing aborted"),
-        "remaining program must be aborted fail-closed, not submitted unpaced:\n{stdout}"
-    );
-    assert!(
-        stdout.contains("Succeeded: 1") && stdout.contains("Failed: 1"),
-        "summary must reflect one submitted + one aborted program:\n{stdout}"
-    );
-}
-
-#[test]
 fn deploy_program_path_json_includes_program_id() {
     let temp = tempdir().expect("tempdir");
     let rpc = RpcStub::start();
@@ -2677,14 +2379,14 @@ fn deploy_program_path_json_includes_program_id() {
 }
 
 #[test]
-fn deploy_program_id_unavailable_when_spel_missing() {
+fn deploy_fails_with_a_setup_hint_when_spel_is_missing() {
     let temp = tempdir().expect("tempdir");
     let rpc = RpcStub::start();
     setup_wallet_project(temp.path(), Some(&rpc.url));
     write_guest_program(temp.path(), "hello");
     write_guest_binary(temp.path(), "hello");
-    // Remove the spel stub the helper placed; deploy should still succeed
-    // and print the "unavailable" hint instead of a hex.
+    // Deploys go through the vendored `spel deploy`; without it there is
+    // nothing to deploy with, and the error says how to get it.
     fs::remove_file(temp.path().join("spel/target/release/spel")).expect("remove spel stub");
 
     Command::new(assert_cmd::cargo::cargo_bin!("logos-scaffold"))
@@ -2692,10 +2394,9 @@ fn deploy_program_id_unavailable_when_spel_missing() {
         .arg("deploy")
         .arg("hello")
         .assert()
-        .success()
-        .stdout(
-            predicate::str::contains("OK  hello submitted")
-                .and(predicate::str::contains("program_id: unavailable"))
+        .failure()
+        .stderr(
+            predicate::str::contains("vendored spel binary not found")
                 .and(predicate::str::contains("logos-scaffold setup")),
         );
 }
@@ -2837,9 +2538,9 @@ fn deploy_multi_program_json_emits_deploys_array() {
         "missing beta program_id in:\n{trimmed}"
     );
     assert_eq!(
-        trimmed.matches("\"status\":\"submitted\"").count(),
+        trimmed.matches("\"status\":\"deployed\"").count(),
         2,
-        "expected exactly two submitted entries in:\n{trimmed}"
+        "expected exactly two deployed entries in:\n{trimmed}"
     );
 }
 
@@ -2869,12 +2570,12 @@ fn deploy_json_output_parses_as_valid_json() {
 
     let value: serde_json::Value =
         serde_json::from_str(trimmed).expect("single-program --json output must be valid JSON");
-    let obj = value
-        .as_object()
-        .expect("top-level value must be an object");
+    // `--program-path` reports through the same `deploys` array as a
+    // discovered deploy.
+    let obj = value["deploys"][0].as_object().expect("one deploys entry");
     assert_eq!(
         obj.get("status").and_then(|v| v.as_str()),
-        Some("submitted"),
+        Some("deployed"),
         "missing or wrong status in: {trimmed}"
     );
     assert!(
@@ -2966,8 +2667,8 @@ fn deploy_multi_program_json_records_failed_entries_with_error() {
         "stdout must remain a JSON object even with failures; got:\n{stdout}"
     );
     assert!(
-        trimmed.contains("\"status\":\"submitted\"") && trimmed.contains("\"program\":\"alpha\""),
-        "alpha must be present and submitted in:\n{trimmed}"
+        trimmed.contains("\"status\":\"deployed\"") && trimmed.contains("\"program\":\"alpha\""),
+        "alpha must be present and deployed in:\n{trimmed}"
     );
     assert!(
         trimmed.contains("\"status\":\"failed\"") && trimmed.contains("\"program\":\"beta\""),
@@ -3967,7 +3668,6 @@ fn start_test_node_and_read_runtime_config(
     let mut command = Command::new(assert_cmd::cargo::cargo_bin!("logos-scaffold"));
     command
         .current_dir(project_root)
-        .env("LOGOS_BLOCKCHAIN_CIRCUITS", &fixtures.circuits_path)
         .arg("test-node")
         .arg("start")
         .arg("--work-dir")
@@ -3983,7 +3683,7 @@ fn start_test_node_and_read_runtime_config(
 
     TestNodeStopGuard::new(project_root, work_dir, true).stop();
 
-    let runtime_config_path = work_dir.join("sequencer_config.json");
+    let runtime_config_path = work_dir.join("home/sequencer_config.json");
     assert_test_node_launched_with_config(
         &fixtures.sequencer_observation_path,
         &runtime_config_path,
@@ -4003,7 +3703,6 @@ fn run_test_node_and_observe_config(
     let mut command = Command::new(assert_cmd::cargo::cargo_bin!("logos-scaffold"));
     command
         .current_dir(project_root)
-        .env("LOGOS_BLOCKCHAIN_CIRCUITS", &fixtures.circuits_path)
         .arg("test-node")
         .arg("run");
     command.args(extra_args);
@@ -4161,6 +3860,10 @@ fn setup_wallet_project(project_root: &Path, sequencer_addr: Option<&str>) {
     write_spel_stub(&project_root.join("spel"));
     write_scaffold_toml(project_root, &lez_path);
     write_wallet_config(project_root, sequencer_addr);
+    write_default_wallet(
+        project_root,
+        "Public/8zxWNm1qh6FLsJpVBuDxdxcTm55qHPgFEdqJpPVu1fuy",
+    );
 }
 
 /// Place a minimal `spel` stub at `<spel_path>/target/release/spel`. It
@@ -4207,6 +3910,25 @@ if [ "$#" -ge 2 ] && [ "$1" = "program-id" ]; then
   exit 0
 fi
 
+if [ "$#" -ge 2 ] && [ "$1" = "deploy" ]; then
+  bin_name="$(basename "$2")"
+  if [ "${FAIL_PROGRAM:-}" = "$bin_name" ]; then
+    echo "Deploy failed: simulated deploy failure for $bin_name" >&2
+    exit 2
+  fi
+  if [ "${DEPLOY_FAIL_TIMEOUT_TRANSPORT:-}" = "$bin_name" ]; then
+    echo "Deploy failed: Transaction not found in preconfigured amount of blocks" >&2
+    echo "error sending request for url (http://127.0.0.1:3040/): Connection refused (os error 111)" >&2
+    exit 1
+  fi
+  if [ -n "${SPEL_DEPLOY_ARGS_LOG:-}" ]; then
+    echo "$*" >> "$SPEL_DEPLOY_ARGS_LOG"
+  fi
+  echo "📦 Deploying $2" >&2
+  echo "${SPEL_DEPLOY_ADDRESS:-6iArKUXxhUJqS7kCaPNhwMWt3ro71PDyBj7jwAyE2VQV}"
+  exit 0
+fi
+
 # Echo other invocations so the proxy test can verify args reach the binary.
 echo "spel stub invoked: $*"
 exit 0
@@ -4226,13 +3948,10 @@ exit 0
 /// then repeat to 64 chars) so tests can assert exact hex without invoking
 /// the stub themselves. No hash table, no polynomial — if the formula ever
 /// drifts, both sides of the equation are right next to each other.
-fn expected_stub_program_id(bin_name: &str) -> String {
-    let mut hex: String = bin_name.bytes().map(|b| format!("{b:02x}")).collect();
-    while hex.len() < 64 {
-        hex = format!("{hex}{hex}");
-    }
-    hex.truncate(64);
-    hex
+fn expected_stub_program_id(_bin_name: &str) -> String {
+    // The spel stub's `deploy` prints this address unless
+    // `SPEL_DEPLOY_ADDRESS` says otherwise.
+    VALID_ACCOUNT_ID.to_string()
 }
 
 fn write_wallet_config(project_root: &Path, sequencer_addr: Option<&str>) {
@@ -4240,33 +3959,24 @@ fn write_wallet_config(project_root: &Path, sequencer_addr: Option<&str>) {
     fs::create_dir_all(&wallet_home).expect("create wallet home");
     let path = wallet_home.join("wallet_config.json");
 
-    let mut value = serde_json::json!({
-        "initial_accounts": [
-            { "Public": { "account_id": VALID_ACCOUNT_ID } }
-        ]
-    });
+    let mut value = serde_json::json!({ "seq_poll_timeout": "1s" });
     if let Some(addr) = sequencer_addr {
-        value["sequencer_addr"] = serde_json::Value::String(addr.to_string());
+        value["sequencer"] = serde_json::json!({ "sequencer_addr": addr });
     }
 
     let text = serde_json::to_string_pretty(&value).expect("wallet config json");
     fs::write(path, text).expect("write wallet config");
 }
 
-/// The LEZ v0.2.4 wallet config shape: the address lives under
-/// `sequencers[0].sequencer_addr`, with no top-level key.
-fn write_wallet_config_nested(project_root: &Path, sequencer_addr: &str) {
-    let wallet_home = project_root.join(".scaffold/wallet");
-    fs::create_dir_all(&wallet_home).expect("create wallet home");
-    let value = serde_json::json!({
-        "sequencers": [{ "sequencer_addr": sequencer_addr }],
-        "seq_poll_timeout": "30s",
-        "initial_accounts": [
-            { "Public": { "account_id": VALID_ACCOUNT_ID } }
-        ]
-    });
-    let text = serde_json::to_string_pretty(&value).expect("wallet config json");
-    fs::write(wallet_home.join("wallet_config.json"), text).expect("write wallet config");
+/// Record `address` as the project's default wallet (what `setup` does).
+fn write_default_wallet(project_root: &Path, address: &str) {
+    let state = project_root.join(".scaffold/state");
+    fs::create_dir_all(&state).expect("create state dir");
+    fs::write(
+        state.join("wallet.state"),
+        format!("default_address={address}\n"),
+    )
+    .expect("write wallet.state");
 }
 
 fn write_wallet_stub(lez_path: &Path) {
@@ -4275,67 +3985,46 @@ fn write_wallet_stub(lez_path: &Path) {
     let script = r#"#!/bin/sh
 set -eu
 
+# The LEZ wallet reads its storage password from LEE_WALLET_PASSWORD.
 require_password_if_configured() {
   if [ "${EXPECT_PASSWORD:-}" = "" ]; then
     return 0
   fi
-  IFS= read -r provided || true
-  if [ "$provided" != "$EXPECT_PASSWORD" ]; then
+  if [ "${LEE_WALLET_PASSWORD:-}" != "$EXPECT_PASSWORD" ]; then
     echo "password mismatch" >&2
     exit 3
   fi
 }
 
 if [ "$#" -ge 2 ] && [ "$1" = "account" ] && [ "$2" = "list" ]; then
-  echo "Preconfigured Public/6iArKUXxhUJqS7kCaPNhwMWt3ro71PDyBj7jwAyE2VQV"
   echo "/ Public/8zxWNm1qh6FLsJpVBuDxdxcTm55qHPgFEdqJpPVu1fuy"
-  exit 0
-fi
-
-if [ "$#" -ge 2 ] && [ "$1" = "account" ] && [ "$2" = "get" ]; then
-  if [ "${TOPUP_PREFLIGHT_FAIL:-0}" = "1" ]; then
-    echo "simulated account get failure" >&2
-    exit 4
-  fi
-  if [ "${TOPUP_ACCOUNT_STATE:-initialized}" = "uninitialized" ]; then
-    echo "Account is Uninitialized"
-  else
-    echo "Account state: Initialized"
+  if [ -f "${LEE_WALLET_HOME_DIR:-.}/.funder-imported" ]; then
+    echo "/ Public/7VDm7YRPvimbZgCzuFqCGf6RwPsTV3XY5W9DzT71oain"
   fi
   exit 0
 fi
 
-if [ "$#" -ge 3 ] && [ "$1" = "auth-transfer" ] && [ "$2" = "init" ] && [ "$3" = "--account-id" ]; then
+if [ "$#" -ge 3 ] && [ "$1" = "account" ] && [ "$2" = "import" ] && [ "$3" = "public" ]; then
   require_password_if_configured
-  if [ "${TOPUP_INIT_FAIL_CONNECT:-0}" = "1" ]; then
-    echo "connection refused" >&2
-    exit 1
-  fi
-  if [ "${TOPUP_INIT_FAIL_ALREADY:-0}" = "1" ]; then
-    echo "Error: Account must be uninitialized" >&2
-    exit 1
-  fi
-  marker_path="${NSSA_WALLET_HOME_DIR:-.}/.topup-init-ran"
-  : > "$marker_path"
-  echo "init ok"
+  mkdir -p "${LEE_WALLET_HOME_DIR:-.}"
+  : > "${LEE_WALLET_HOME_DIR:-.}/.funder-imported"
+  echo "Imported public account Public/7VDm7YRPvimbZgCzuFqCGf6RwPsTV3XY5W9DzT71oain"
   exit 0
 fi
 
-if [ "$#" -ge 2 ] && [ "$1" = "pinata" ] && [ "$2" = "claim" ]; then
+if [ "$#" -ge 3 ] && [ "$1" = "account" ] && [ "$2" = "new" ] && [ "$3" = "public" ]; then
   require_password_if_configured
-  if [ "${TOPUP_GUARD_REQUIRE_INIT:-0}" = "1" ]; then
-    marker_path="${NSSA_WALLET_HOME_DIR:-.}/.topup-init-ran"
-    if [ ! -f "$marker_path" ]; then
-      echo "pinata called before init" >&2
-      exit 9
-    fi
+  echo "Generated new account with account_id Public/8zxWNm1qh6FLsJpVBuDxdxcTm55qHPgFEdqJpPVu1fuy at path /0"
+  exit 0
+fi
+
+if [ "$#" -ge 2 ] && [ "$1" = "auth-transfer" ] && [ "$2" = "send" ]; then
+  require_password_if_configured
+  if [ -n "${TOPUP_ARGS_LOG:-}" ]; then
+    echo "$*" >> "$TOPUP_ARGS_LOG"
   fi
   if [ "${TOPUP_FAIL_CONNECT:-0}" = "1" ]; then
     echo "connection refused" >&2
-    exit 1
-  fi
-  if [ "${TOPUP_FAIL_LEADER:-0}" = "1" ]; then
-    echo "Error: Failed to find leader" >&2
     exit 1
   fi
   if [ "${TOPUP_FAIL_TIMEOUT:-0}" = "1" ]; then
@@ -4343,42 +4032,15 @@ if [ "$#" -ge 2 ] && [ "$1" = "pinata" ] && [ "$2" = "claim" ]; then
     exit 1
   fi
   if [ "${TOPUP_FAIL_TIMEOUT_TRANSPORT:-0}" = "1" ]; then
-    # A sequencer dying mid-claim: the tx was submitted (tx_hash on stdout) and
-    # the poller then failed with BOTH the confirmation-timeout line AND a
-    # transport token in the same combined output. The confirmation-timeout
-    # branch must own this (status: pending), not the connectivity classifier.
-    echo "tx_hash=pinata-topup-hash"
+    # A sequencer dying mid-transfer: the tx was submitted (tx_hash on stdout)
+    # and the poller then failed with BOTH the confirmation-timeout line AND a
+    # transport token. The confirmation-timeout branch must own this.
+    echo "tx_hash=topup-hash"
     echo "Error: Transaction not found in preconfigured amount of blocks" >&2
     echo "error sending request for url (http://127.0.0.1:3040/): Connection refused (os error 111)" >&2
     exit 1
   fi
-  echo "tx_hash=pinata-topup-hash"
-  exit 0
-fi
-
-if [ "$#" -ge 2 ] && [ "$1" = "deploy-program" ]; then
-  require_password_if_configured
-  bin_path="$2"
-  bin_name="$(basename "$bin_path")"
-  if [ "${FAIL_PROGRAM:-}" = "$bin_name" ]; then
-    echo "simulated deploy failure for $bin_name" >&2
-    exit 2
-  fi
-  if [ "${DEPLOY_FAIL_TIMEOUT_TRANSPORT:-}" = "$bin_name" ]; then
-    # Sequencer dying mid-deploy: the submission failed with BOTH the
-    # confirmation-timeout line AND a transport token in the combined output.
-    # deploy's loop must classify this as connectivity (sequencer-unavailable
-    # hint), not "inspect sequencer logs and retry".
-    echo "Error: Transaction not found in preconfigured amount of blocks" >&2
-    echo "error sending request for url (http://127.0.0.1:3040/): Connection refused (os error 111)" >&2
-    exit 1
-  fi
-  # WALLET_NO_TX=1: simulate the wallet not surfacing a tx identifier so
-  # tests can assert the deploy JSON omits the `tx` key when None.
-  if [ "${WALLET_NO_TX:-0}" = "1" ]; then
-    exit 0
-  fi
-  echo "tx_hash=deploy-$bin_name"
+  echo "tx_hash=topup-hash"
   exit 0
 fi
 
@@ -4433,13 +4095,6 @@ impl RpcStub {
     /// poll mirrors a live sequencer.
     fn start() -> Self {
         Self::start_with_advance(true)
-    }
-
-    /// Constant head: models a sequencer whose block production has stalled,
-    /// for asserting that deploy pacing aborts fail-closed instead of
-    /// batching the remaining ELFs unpaced.
-    fn start_stalled() -> Self {
-        Self::start_with_advance(false)
     }
 
     fn start_with_advance(advance: bool) -> Self {
@@ -4986,10 +4641,15 @@ fn init_refreshes_skills_when_already_at_v0_2_0_scaffold_toml() {
 }
 
 #[test]
-fn init_migrates_pre_v0_2_0_scaffold_toml_in_place() {
+fn init_migrates_a_0_2_0_scaffold_toml_onto_the_current_stack() {
     let temp = tempdir().expect("tempdir");
     let scaffold_path = temp.path().join("scaffold.toml");
-    let original = "# user comment\n[scaffold]\nversion = \"0.1.0\"\n\n[repos.lez]\nurl = \"u\"\nsource = \"u\"\npath = \"p\"\npin = \"abc\"\n";
+    let original = "# user comment\n[scaffold]\nversion = \"0.2.0\"\n\n\
+        [repos.lez]\nsource = \"https://github.com/logos-blockchain/logos-execution-zone.git\"\n\
+        pin = \"47eba256479f6f785acbd138834340703cd03401\"\n\n\
+        [repos.spel]\nsource = \"https://github.com/logos-co/spel.git\"\n\
+        pin = \"4107dcb14ec0eb64e9e80a9691a3df0b9acd3c2b\"\n\n\
+        [circuits]\nversion = \"0.4.2\"\n";
     fs::write(&scaffold_path, original).expect("seed scaffold.toml");
 
     Command::new(assert_cmd::cargo::cargo_bin!("lgs"))
@@ -4997,94 +4657,57 @@ fn init_migrates_pre_v0_2_0_scaffold_toml_in_place() {
         .arg("init")
         .assert()
         .success()
-        .stdout(predicate::str::contains("migrated to schema v0.2.0"));
+        .stdout(
+            predicate::str::contains("migrated to schema v0.3.0")
+                .and(predicate::str::contains("[repos.lez].pin"))
+                .and(predicate::str::contains("removed [circuits]")),
+        );
 
     let after = fs::read_to_string(&scaffold_path).expect("read scaffold.toml");
-    assert!(
-        after.contains("# user comment"),
-        "user comments must be preserved; got:\n{after}"
-    );
-    assert!(
-        after.contains("version = \"0.2.0\""),
-        "[scaffold].version must be bumped; got:\n{after}"
-    );
-    assert!(
-        after.contains("[repos.spel]"),
-        "[repos.spel] must be appended; got:\n{after}"
-    );
-    assert!(
-        !after.contains("url ="),
-        "url field must be stripped; got:\n{after}"
-    );
+    assert!(after.contains("# user comment"), "comments kept:\n{after}");
+    assert!(after.contains("version = \"0.3.0\""), "{after}");
+    assert!(!after.contains("47eba256"), "LEZ re-pinned:\n{after}");
+    assert!(!after.contains("[circuits]"), "{after}");
+    assert!(temp.path().join("scaffold.toml.bak").exists());
 }
 
+/// The migration preview and the migration itself both warn when the
+/// project's own code still builds against the previous LEZ: `init` moves the
+/// config, not the code, and the preview is what people read before applying.
 #[test]
-fn init_splits_basecamp_lgpm_flake_into_repos_lgpm() {
+fn init_and_its_dry_run_warn_about_code_still_on_the_old_lez() {
     let temp = tempdir().expect("tempdir");
-    let scaffold_path = temp.path().join("scaffold.toml");
-    // Pre-0.2.0: lgpm pinned via [basecamp].lgpm_flake (canonical
-    // github:owner/repo/<sha>#attr form). After `lgs init`, the flake ref
-    // must be split into source/pin/attr under [repos.lgpm].
-    let original = r#"[scaffold]
-version = "0.1.0"
+    fs::write(
+        temp.path().join("scaffold.toml"),
+        "[scaffold]\nversion = \"0.2.0\"\n\n\
+         [repos.lez]\nsource = \"https://github.com/logos-blockchain/logos-execution-zone.git\"\n\
+         pin = \"47eba256479f6f785acbd138834340703cd03401\"\n\n\
+         [repos.spel]\nsource = \"https://github.com/logos-co/spel.git\"\n\
+         pin = \"4107dcb14ec0eb64e9e80a9691a3df0b9acd3c2b\"\n",
+    )
+    .expect("seed scaffold.toml");
+    fs::write(
+        temp.path().join("Cargo.toml"),
+        "[workspace.dependencies]\nlee = { git = \"https://github.com/logos-blockchain/logos-execution-zone.git\", \
+         rev = \"47eba256479f6f785acbd138834340703cd03401\" }\n",
+    )
+    .expect("seed Cargo.toml");
 
-[repos.lez]
-source = "https://example/lez.git"
-pin = "deadbeef"
-
-[repos.spel]
-source = "https://example/spel.git"
-pin = "deadbeef"
-
-[basecamp]
-pin = "deadbeef"
-source = "https://example/basecamp"
-lgpm_flake = "github:logos-co/logos-package-manager/cafef00dcafef00dcafef00dcafef00dcafef00d#cli"
-port_base = 60000
-port_stride = 10
-
-[wallet]
-home_dir = ".scaffold/wallet"
-"#;
-    fs::write(&scaffold_path, original).expect("seed scaffold.toml");
-
-    Command::new(assert_cmd::cargo::cargo_bin!("lgs"))
-        .current_dir(temp.path())
-        .arg("init")
-        .assert()
-        .success();
-
-    let after = fs::read_to_string(&scaffold_path).expect("read scaffold.toml");
-    assert!(
-        !after.contains("lgpm_flake"),
-        "lgpm_flake key must be removed; got:\n{after}"
-    );
-    assert!(
-        after.contains("[repos.lgpm]"),
-        "[repos.lgpm] section must be appended; got:\n{after}"
-    );
-    assert!(
-        after.contains("github:logos-co/logos-package-manager"),
-        "[repos.lgpm].source must carry the flake source; got:\n{after}"
-    );
-    assert!(
-        after.contains("cafef00dcafef00dcafef00dcafef00dcafef00d"),
-        "[repos.lgpm].pin must be the SHA from the flake ref; got:\n{after}"
-    );
-    assert!(
-        after.contains("attr = \"cli\""),
-        "[repos.lgpm].attr must carry the flake attr; got:\n{after}"
-    );
-
-    // Re-running init on the now-migrated config must succeed (skills get
-    // refreshed) and report that no migration was needed.
-    Command::new(assert_cmd::cargo::cargo_bin!("lgs"))
-        .current_dir(temp.path())
-        .arg("init")
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("already at schema"))
-        .stdout(predicate::str::contains("AI skills refreshed"));
+    for args in [&["init", "--dry-run"][..], &["init"][..]] {
+        Command::new(assert_cmd::cargo::cargo_bin!("lgs"))
+            .current_dir(temp.path())
+            .args(args)
+            .assert()
+            .success()
+            .stdout(
+                predicate::str::contains("the project's code still depends on another LEZ")
+                    .and(predicate::str::contains("lee (rev = 47eba256")),
+            );
+        if args.len() == 2 {
+            let toml = fs::read_to_string(temp.path().join("scaffold.toml")).expect("read");
+            assert!(toml.contains("0.2.0"), "dry run must not migrate:\n{toml}");
+        }
+    }
 }
 
 #[test]
@@ -5178,13 +4801,12 @@ fn completions_zsh_registers_both_names_in_pristine_shell() {
     );
 }
 
-/// Pre-0.2.0 scaffold.toml with all the legacy signals (url field on
-/// [repos.lez], [basecamp.modules.*], [basecamp].lgpm_flake/pin/source).
-/// Every non-init command must hard-fail when this is present and the
-/// migration hint must point at `init`.
+/// A scaffold.toml from the previous release stack (schema 0.2.0). Every
+/// non-init command must hard-fail when this is present and the migration
+/// hint must point at `init`.
 const PRE_V0_2_0_SCAFFOLD_TOML: &str = r#"# preserved comment
 [scaffold]
-version = "0.1.0"
+version = "0.2.0"
 cache_root = "cache"
 
 [repos.lez]
@@ -5257,30 +4879,6 @@ fn setup_hard_fails_on_pre_v0_2_0_scaffold_toml() {
     assert_pre_v0_2_0_rejection(&["setup"]);
 }
 
-/// F1: `doctor` must surface the configured circuits install directory when
-/// the release has not been fetched yet.
-#[test]
-fn doctor_reports_configured_circuits_missing() {
-    let temp = tempdir().expect("tempdir");
-    let project = temp.path();
-    fs::write(project.join("scaffold.toml"), MINIMAL_SCAFFOLD_TOML).expect("write scaffold.toml");
-
-    Command::new(assert_cmd::cargo::cargo_bin!("logos-scaffold"))
-        .current_dir(project)
-        .env_remove("LOGOS_BLOCKCHAIN_CIRCUITS")
-        .arg("doctor")
-        .assert()
-        .failure()
-        .stdout(
-            predicate::str::contains("logos-blockchain-circuits")
-                .and(predicate::str::contains(".scaffold/circuits"))
-                .and(predicate::str::contains("logos-scaffold setup"))
-                // Must NOT surface a raw cargo build-script panic.
-                .and(predicate::str::contains("logos-blockchain-pol").not())
-                .and(predicate::str::contains("build script").not()),
-        );
-}
-
 /// scaffold#259: a project that opts into the host-toolchain guest build gets
 /// told, in doctor, that its `program_id` is not reproducible.
 #[test]
@@ -5347,16 +4945,14 @@ fn build_guest_flag_rejects_unknown_modes() {
 /// would hand back a local build to someone who asked for a deterministic one.
 #[test]
 fn build_guest_flag_is_rejected_on_subcommands_rather_than_ignored() {
-    for sub in ["idl", "client"] {
-        Command::new(assert_cmd::cargo::cargo_bin!("logos-scaffold"))
-            .arg("build")
-            .arg("--guest")
-            .arg("docker")
-            .arg(sub)
-            .assert()
-            .failure()
-            .stderr(predicate::str::contains("`--guest` applies to"));
-    }
+    Command::new(assert_cmd::cargo::cargo_bin!("logos-scaffold"))
+        .arg("build")
+        .arg("--guest")
+        .arg("docker")
+        .arg("idl")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("`--guest` applies to"));
 }
 
 #[test]
@@ -5448,33 +5044,9 @@ fn build_idl_fails_loudly_on_default_framework() {
         .assert()
         .failure()
         .stderr(
-            predicate::str::contains(
-                "`build idl` only applies to `spel` projects and legacy `lez-framework` projects",
-            )
-            .and(predicate::str::contains("framework.kind = `default`"))
-            .and(predicate::str::contains("--template spel")),
-        );
-}
-
-#[test]
-fn build_client_fails_loudly_on_default_framework() {
-    // C4: same as `build idl` — explicit `build client` on a default-framework
-    // project must fail rather than silently no-op.
-    let temp = tempdir().expect("tempdir");
-    fs::write(temp.path().join("scaffold.toml"), MINIMAL_SCAFFOLD_TOML)
-        .expect("seed scaffold.toml");
-
-    Command::new(assert_cmd::cargo::cargo_bin!("logos-scaffold"))
-        .current_dir(temp.path())
-        .args(["build", "client"])
-        .assert()
-        .failure()
-        .stderr(
-            predicate::str::contains(
-                "`build client` only applies to `spel` projects and legacy `lez-framework` projects",
-            )
-            .and(predicate::str::contains("framework.kind = `default`"))
-            .and(predicate::str::contains("--template spel")),
+            predicate::str::contains("`build idl` only applies to `spel` projects")
+                .and(predicate::str::contains("framework.kind = `default`"))
+                .and(predicate::str::contains("--template spel")),
         );
 }
 
@@ -5628,11 +5200,11 @@ fn run_fails_at_build_step_in_mock_project() {
         .arg("run")
         .assert()
         .failure()
-        .stdout(predicate::str::contains("[1/5] Building..."));
+        .stdout(predicate::str::contains("[1/4] Building..."));
 }
 
 #[test]
-fn run_with_post_deploy_hook_shows_6_steps_in_output() {
+fn run_with_post_deploy_hook_shows_5_steps_in_output() {
     // When a post_deploy hook is configured, the step counter shows /6.
     let temp = tempdir().expect("tempdir");
     setup_wallet_project(temp.path(), Some("http://127.0.0.1:3040"));
@@ -5643,7 +5215,7 @@ fn run_with_post_deploy_hook_shows_6_steps_in_output() {
         .arg("run")
         .assert()
         .failure() // still fails at build
-        .stdout(predicate::str::contains("[1/6] Building..."));
+        .stdout(predicate::str::contains("[1/5] Building..."));
 }
 
 #[test]
@@ -5658,7 +5230,7 @@ fn run_with_multiple_post_deploy_hooks_uses_array_form() {
         .arg("run")
         .assert()
         .failure() // still fails at build
-        .stdout(predicate::str::contains("[1/6] Building..."));
+        .stdout(predicate::str::contains("[1/5] Building..."));
 }
 
 #[test]
@@ -5676,12 +5248,12 @@ fn run_no_post_deploy_flag_skips_configured_hooks() {
         .arg("--no-post-deploy")
         .assert()
         .failure()
-        .stdout(predicate::str::contains("[1/5] Building..."));
+        .stdout(predicate::str::contains("[1/4] Building..."));
 }
 
 #[test]
 fn run_post_deploy_flag_overrides_configured_hooks() {
-    // --post-deploy replaces config hooks. With one config hook ([1/6]) and
+    // --post-deploy replaces config hooks. With one config hook ([1/5]) and
     // two flag overrides, the resulting step count stays at /6 — proving
     // that the flag took effect and config wasn't merged on top.
     let temp = tempdir().expect("tempdir");
@@ -5697,7 +5269,7 @@ fn run_post_deploy_flag_overrides_configured_hooks() {
         .arg("echo override-b")
         .assert()
         .failure()
-        .stdout(predicate::str::contains("[1/6] Building..."));
+        .stdout(predicate::str::contains("[1/5] Building..."));
 }
 
 fn append_run_config(project_root: &Path, post_deploy: &[&str]) {
@@ -5749,7 +5321,7 @@ fn run_with_reset_flag_starts_pipeline() {
         .arg("--reset")
         .assert()
         .failure()
-        .stdout(predicate::str::contains("[1/5] Building..."))
+        .stdout(predicate::str::contains("[1/4] Building..."))
         .stderr(predicate::str::contains("scaffold.toml requested reset = true").not());
 }
 
@@ -5768,7 +5340,7 @@ fn run_with_reset_in_config_emits_destructive_intent_warning() {
         .arg("run")
         .assert()
         .failure()
-        .stdout(predicate::str::contains("[1/5] Building..."))
+        .stdout(predicate::str::contains("[1/4] Building..."))
         .stderr(predicate::str::contains(
             "scaffold.toml requested reset = true",
         ));
@@ -5789,7 +5361,7 @@ fn run_no_reset_flag_overrides_config_reset_true() {
         .arg("--no-reset")
         .assert()
         .failure()
-        .stdout(predicate::str::contains("[1/5] Building..."))
+        .stdout(predicate::str::contains("[1/4] Building..."))
         .stderr(predicate::str::contains("scaffold.toml requested reset = true").not());
 }
 
@@ -5884,10 +5456,7 @@ fn new_rejects_an_unknown_template_and_names_the_valid_ones() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("unsupported template"))
-        .stderr(predicate::str::contains("`default` or `spel`"))
-        // A typo close to the deprecated alias must not be told the option
-        // does not exist at all — the alias is still accepted.
-        .stderr(predicate::str::contains("lez-framework"));
+        .stderr(predicate::str::contains("`default` or `spel`"));
 }
 
 #[test]
@@ -5917,31 +5486,6 @@ fn new_spel_rejects_lez_path_before_touching_the_environment() {
         !temp.path().join("demo").exists(),
         "a failed `new` must not leave a partial project directory behind"
     );
-}
-
-#[test]
-fn new_lez_framework_warns_and_maps_to_spel() {
-    let temp = tempdir().expect("tempdir");
-
-    // `--lez-path` makes the spel path bail immediately, so this asserts the
-    // deprecation warning without cloning anything. Reaching the spel-only
-    // error at all is what proves the alias mapped to `spel`.
-    Command::new(assert_cmd::cargo::cargo_bin!("logos-scaffold"))
-        .current_dir(temp.path())
-        .args([
-            "new",
-            "demo",
-            "--template",
-            "lez-framework",
-            "--lez-path",
-            temp.path().to_str().expect("utf8 path"),
-        ])
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains(
-            "template `lez-framework` is deprecated; use `--template spel` instead",
-        ))
-        .stderr(predicate::str::contains("`--template spel`"));
 }
 
 /// stdout whose reader has already hung up, like `lgs … | head -1` after `head` exits.
@@ -5978,4 +5522,28 @@ fn closed_stdout_ends_by_sigpipe_without_a_panic_or_error_line() {
             out.status
         );
     }
+}
+
+/// `lgs … 2>&1 | head`: an error line written to a closed stderr ends the process
+/// by SIGPIPE too, not by a "failed printing to stderr" panic (exit 101).
+#[cfg(unix)]
+#[test]
+fn closed_stderr_ends_by_sigpipe_without_a_panic() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let temp = tempdir().expect("tempdir");
+    // Outside a project every project command fails with an error on stderr.
+    let out = std::process::Command::new(assert_cmd::cargo::cargo_bin!("logos-scaffold"))
+        .arg("doctor")
+        .current_dir(temp.path())
+        .stdout(closed_pipe_stdout())
+        .stderr(closed_pipe_stdout())
+        .output()
+        .expect("run");
+    assert_eq!(
+        out.status.signal(),
+        Some(libc::SIGPIPE),
+        "an error printed to a closed stderr should end by SIGPIPE, got {:?}",
+        out.status
+    );
 }

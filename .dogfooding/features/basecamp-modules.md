@@ -98,8 +98,8 @@ found`.
 ### Expected
 Every name in a project source's `dependencies` / `optional_dependencies` (plain or
 `{name, version, signer}` form) is resolved. A name already keyed in `[modules]` or bundled by
-basecamp (`capability_module`, `modules_state`, `package_downloader`, `package_manager`,
-`package_manager_ui`) needs nothing. Otherwise the source's `flake.lock` or scaffold's default
+basecamp (`app_manager_ui`, `capability_module`, `intents_module`, `modules_state`,
+`package_downloader`, `package_manager`, `package_manager_ui`, `storage_module`) needs nothing. Otherwise the source's `flake.lock` or scaffold's default
 table is used, and the result is inserted with `role = "dependency"`. An unresolvable required
 dep fails before anything is written, naming the dep and two fixes. An unresolvable optional
 dep is skipped with a `note:`. A dep on a name an older basecamp bundled (`main_ui`,
@@ -148,8 +148,9 @@ BCMOD-001.
 
 ### Success criteria
 - Step 1 exits 0 both times, and the log file exists. Doctor shows no drift.
-- The `ls` lists only names keyed in `[modules]`, and none of `capability_module`,
-  `modules_state`, `package_downloader` or `package_manager`.
+- The `ls` lists only names keyed in `[modules]`, and none of the modules basecamp bundles
+  (`capability_module`, `intents_module`, `modules_state`, `package_downloader`,
+  `package_manager`, `storage_module`).
 - Step 3 exits non-zero, and the error names `lgpm install /tmp/badlgx/broken.lgx into
   alice`.
 

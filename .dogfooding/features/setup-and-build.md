@@ -22,7 +22,7 @@ scenarios:
     source: DOGFOODING.md@740e5e9 D8
     depends_on: [CREATE-001]
   - id: BUILD-004
-    title: Docker guest builds are byte-reproducible and their ids differ from local builds
+    title: Docker guest builds are byte-reproducible and their image ids differ from local builds
     priority: P1
     provenance: documented
     source: DOGFOODING.md@740e5e9 D8
@@ -33,51 +33,49 @@ scenarios:
     provenance: documented
     source: DOGFOODING.md@740e5e9 D8
     depends_on: [BUILD-001]
-  - id: BUILD-006
-    title: setup --prebuilt installs only a verified sequencer
-    priority: P2
-    provenance: documented
-    source: DOGFOODING.md@740e5e9 D1
-    depends_on: [CREATE-001]
-retired: [BUILD-007]
+retired: [BUILD-006, BUILD-007]
 ---
 
 # Setup and build
 
-`setup` syncs the pinned LEZ and spel and builds `sequencer_service`, `wallet` and `spel`
-into the project-local cache checkout. It also materializes the pinned circuits and seeds a
-default wallet. `build` chains `setup`, builds the workspace, and builds the risc0 guests in
-the mode set by `[build].guest`. That is `docker` (default, reproducible `program_id`) or
-`local` (host toolchain). The last `build` decides what `deploy` ships.
-Related: [Deploy](deploy.md), [Localnet](localnet.md), [Diagnostics](diagnostics.md).
+`setup` syncs the pinned LEZ and spel and builds LEZ's standalone `sequencer_service` and
+`wallet` (one cargo invocation) and `spel` into the project-local cache checkout. It then
+prepares the project wallet: points it at `[localnet].port`, imports the localnet's
+genesis-funded dev account, and creates a default account. `build` chains `setup`, builds the
+workspace, and builds the risc0 guests in the mode set by `[build].guest`. That is `docker`
+(default, reproducible ELFs) or `local` (host toolchain). The last `build` decides what
+`deploy` ships. Related: [Deploy](deploy.md), [Localnet](localnet.md),
+[Diagnostics](diagnostics.md).
 
 ## BUILD-001 — setup builds the project-local toolchain
 
 ### Expected
-`setup` checks out LEZ and spel at their pins. It builds `sequencer_service`, `wallet` and
-`spel` inside the cache checkout (or the vendored path) and materializes the `[circuits]`
-release into `.scaffold/circuits`, then prints `setup complete`. Default-wallet seeding ends
-in one of these lines, and each is a pass: `default wallet seeded from preconfigured
-account`, `default wallet seeded by initializing wallet storage …`, or (with no localnet
-running, LEZ v0.2.4+) `default wallet seeding deferred: wallet commands need a running
-sequencer …`. Nothing is installed to `PATH`.
+`setup` checks out LEZ and spel at their pins and builds `sequencer_service`, `wallet` and
+`spel` inside the cache checkout (or the vendored path). It writes
+`.scaffold/wallet/wallet_config.json` pointed at `http://127.0.0.1:<[localnet].port>`, prints
+`imported the localnet dev funder account Public/7VDm7YRPvimbZgCzuFqCGf6RwPsTV3XY5W9DzT71oain`
+and `default wallet: Public/<id>` (the latter becomes `default wallet already configured: …` on
+a re-run), and ends with `setup complete`. None of it needs a running sequencer. Nothing is
+installed to `PATH`.
 
 ### Preconditions
 A project from CREATE-001. On Linux, the PCSC headers are installed.
 
 ### Steps
 1. `cd "$SCRATCH_ROOT/dogfood-default" && "$SCAFFOLD_BIN" setup`
-2. `LEZ=$("$SCAFFOLD_BIN" test-node pins --json | jq -r .lez_checkout); ls "$LEZ/target/release/"{sequencer_service,wallet} .scaffold/circuits/pol/verification_key.json`
-3. `which wallet spel sequencer_service`
+2. `LEZ=$("$SCAFFOLD_BIN" test-node pins --json | jq -r .lez_checkout); ls "$LEZ/target/release/"{sequencer_service,wallet}`
+3. `which wallet spel sequencer_service; jq .sequencer .scaffold/wallet/wallet_config.json; cat .scaffold/state/wallet.state`
+4. `"$SCAFFOLD_BIN" setup | tail -3`
 
 ### Success criteria
-- Exit 0 and `setup complete`. Both LEZ binaries and the circuits verification key exist.
-- Step 3 finds nothing from the scaffold cache.
-- The output never contains `warning: could not seed default wallet automatically`.
+- Exit 0 and `setup complete`. Both LEZ binaries exist.
+- Step 3 finds nothing from the scaffold cache on `PATH`; the wallet config names the
+  project's localnet port; `wallet.state` holds `default_address=Public/<id>`.
+- Step 4 is quick (nothing rebuilt) and keeps the same default account.
 
 ### Notes
-If seeding was deferred, the next `setup`, `build` or `run` with localnet up prints the
-seeded line. Cold durations are under "Long steps" in [product.md](../product.md).
+Cold durations are under "Long steps" in [product.md](../product.md). The dev funder's
+secret is public (LEZ's own test key); it exists only on scaffold's localnet and test nodes.
 
 ## BUILD-002 — Default build produces deterministic guest binaries
 
@@ -134,33 +132,31 @@ where it must stay up; step 3 works anywhere).
   same reason (`… not found on PATH`, `Docker daemon not running`, or `did not answer within
   10s` for a hanging daemon). A PASS row next to a refusing `build` is the regression.
 
-## BUILD-004 — Docker guest builds are byte-reproducible and their ids differ from local builds
+## BUILD-004 — Docker guest builds are byte-reproducible and their image ids differ from local builds
 
 ### Expected
 Two docker-mode builds of unchanged source, the second from a clean artefact tree and an
-empty container build cache, produce byte-identical `.bin` files. The `program_id` that
-`deploy --json` reports for a docker build equals the `ImageID` risc0 printed for that
-program during the build, and differs from the `program_id` of a `--guest local` build of
-the same source.
+empty container build cache, produce byte-identical `.bin` files. Each program's image ID
+(`spel program-id <bin>`) equals the `ImageID` risc0 printed for it during the build, and
+differs from the image ID of a `--guest local` build of the same source.
 
 ### Preconditions
-BUILD-002 and localnet up (LOCALNET-001).
+BUILD-002.
 
 ### Steps
 1. `D=target/riscv-guest-docker/riscv32im-risc0-zkvm-elf/docker; shasum -a 256 $D/*.bin > /tmp/first.sha`
 2. `rm -rf target/riscv-guest-docker && docker builder prune -af`
 3. `"$SCAFFOLD_BIN" build 2>&1 | tee /tmp/second.log`
 4. `grep -E '^#[0-9]+ CACHED' /tmp/second.log; shasum -a 256 -c /tmp/first.sha`
-5. `grep ImageID /tmp/second.log; "$SCAFFOLD_BIN" deploy --json | tee /tmp/ids-docker.json`
-6. `"$SCAFFOLD_BIN" build --guest local && "$SCAFFOLD_BIN" deploy --json | tee /tmp/ids-local.json`,
-   then `jq -r '.deploys[] | "\(.program) \(.program_id)"' /tmp/ids-docker.json /tmp/ids-local.json`.
+5. `grep ImageID /tmp/second.log; for b in $D/*.bin; do "$SCAFFOLD_BIN" spel -- program-id "$b"; done`
+6. `"$SCAFFOLD_BIN" build --guest local && for b in $(find target/riscv-guest -path '*release*' -name '*.bin'); do "$SCAFFOLD_BIN" spel -- program-id "$b"; done`.
    Finish with a plain `"$SCAFFOLD_BIN" build` so later scenarios deploy the docker artefacts.
 
 ### Success criteria
 - Step 4's `grep` prints nothing (no build step came from cache) and every `shasum` line is
   `OK`. A run that shows `CACHED` steps has not tested reproducibility: report it as not run.
-- Step 5: each program's `program_id` equals its `ImageID`.
-- Step 6: each program's local `program_id` differs from its docker one, and the local build
+- Step 5: each program's image ID equals its `ImageID` line.
+- Step 6: each program's local image ID differs from its docker one, and the local build
   prints `Clearing deterministic guest artefacts in …`.
 
 ### Notes
@@ -170,8 +166,8 @@ Podman use its equivalent. CI runs the same check in
 `.github/workflows/guest-reproducibility.yml` (path-gated, weekly, and `workflow_dispatch`);
 on a host without Docker cite a run of it and say so. Compare across machines only with the
 same `Cargo.lock`: the container builds `--locked`, and two machines that generated their own
-lockfiles legitimately get different ids. The same id in both modes usually means `deploy`
-picked the same artefact twice; a `deploy <program>` without `--json` echoes the path.
+lockfiles legitimately get different ids. A deployed program's *address* (`deploy`'s
+`program_id`) is not its image ID: every deploy creates a new address.
 
 ## BUILD-005 — Local guest build opt-out
 
@@ -189,41 +185,15 @@ BUILD-001 and the risc0 Rust toolchain installed. Localnet up for step 4.
 1. `"$SCAFFOLD_BIN" build --guest local`
 2. `ls target/riscv-guest-docker 2>&1; find target/riscv-guest -name '*.bin' -path '*release*'`
 3. `printf '\n[build]\nguest = "local"\n' >> scaffold.toml && "$SCAFFOLD_BIN" doctor | grep -E "guest build|container runtime"`
-4. `"$SCAFFOLD_BIN" deploy hello_world 2>&1 | grep 'deploy-program'`
+4. `"$SCAFFOLD_BIN" deploy hello_world 2>&1 | grep 'spel deploy'`
 
 ### Success criteria
 - Step 2 shows no docker tree and lists one release `.bin` per program.
 - Step 3 reads `PASS | guest build | local …` and says it is not reproducible; the
   `container runtime` row is not a WARN about failing guest builds.
-- Step 4's echoed `wallet deploy-program <path>` names
+- Step 4's echoed `spel deploy <path>` names
   `target/riscv-guest/…/release/hello_world.bin`.
 
 ### Notes
 On a host without Docker this is the build every deploying scenario uses; say so in the
 report. The first build also installs the template's host Rust toolchain through rustup.
-
-## BUILD-006 — setup --prebuilt installs only a verified sequencer
-
-### Expected
-`setup --prebuilt` downloads `sequencer_service` instead of building it, and installs it only
-if it matches the published `sequencer_service.sha256`. A missing, empty or malformed
-checksum prints `not installing an unverified binary` and falls back to the source build. A
-digest mismatch is a hard error. With no release published for the pin it prints `no prebuilt
-published yet for tag lssa-prebuilt-<sha>-<arch>-<os>, falling back to source build`.
-`wallet` is always built from source. `build --prebuilt` passes the flag to its `setup`.
-
-### Preconditions
-A fresh project on a cache root where the pin's sequencer is not built yet (a new
-`--cache-root`), so the prebuilt path is taken.
-
-### Steps
-1. `"$SCAFFOLD_BIN" setup --prebuilt` (or `"$SCAFFOLD_BIN" build --prebuilt`)
-
-### Success criteria
-- One of the three outcomes above is printed after `Checking for prebuilt binaries (tag: …)`.
-- An unverified binary never lands in `<lez>/target/release/`.
-
-### Notes
-At the current default pin no prebuilt is published, so the outcome is the fallback and the
-verification path is not exercised: say so in the report. Once the fallback line has printed
-you may stop the command; BUILD-001 already covers the source build.
