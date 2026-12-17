@@ -10,7 +10,9 @@ sequencer: no blockchain node, indexer or Docker needed to run the chain.
 | `src/bin/run_*.rs` | runners: host-side clients that deploy a program and call it |
 | `src/lib.rs` | helpers the runners share (deploy, fee payer, signing) |
 | `scaffold.toml` | scaffold's settings: pinned LEZ / spel, localnet port, build mode |
-| `.cargo/config.toml` | keeps `logos-scaffold build` and a plain `cargo run` on one build cache |
+| `.cargo/config.toml` | keeps `lgs build` and a plain `cargo run` on one build cache |
+
+`lgs` below is scaffold's short name; `logos-scaffold` is the same command.
 
 ## Prerequisites
 
@@ -19,25 +21,25 @@ sequencer: no blockchain node, indexer or Docker needed to run the chain.
 - Docker and `rzup install cargo-risczero 3.1.0`, for the default reproducible
   guest build. Without Docker, set `[build].guest = "local"` in `scaffold.toml`.
 
-`logos-scaffold doctor` checks all of this.
+`lgs doctor` checks all of this.
 
 ## First run
 
 ```bash
-logos-scaffold run
+lgs run
 ```
 
 That builds the LEZ sequencer and wallet (the first time only — it takes a
 while), builds the programs, starts the localnet, funds the project's default
 wallet account and deploys every program, printing each one's address
-(`program_id`). `logos-scaffold localnet status` and `logos-scaffold doctor`
+(`program_id`). `lgs localnet status` and `lgs doctor`
 report where things stand.
 
 ## Run the examples
 
 Each runner deploys the program it needs and then sends a transaction to it,
 so it takes the program binary and a funded account to pay the fees. The
-project's default account (funded by `run`, or `logos-scaffold wallet topup`)
+project's default account (funded by `run`, or `lgs wallet topup`)
 is the natural payer:
 
 ```bash
@@ -51,7 +53,7 @@ export BIN=target/riscv-guest-docker/riscv32im-risc0-zkvm-elf/docker
 ```
 
 Runners open the project wallet themselves, so `LEE_WALLET_HOME_DIR` must
-point at it (`logos-scaffold wallet` sets it for you; `cargo run` does not).
+point at it (`lgs wallet` sets it for you; `cargo run` does not).
 If you set `LOGOS_SCAFFOLD_WALLET_PASSWORD`, export the same value as
 `LEE_WALLET_PASSWORD` too.
 
@@ -59,15 +61,15 @@ Create accounts to write to, and copy their ids (the part after `Public/` or
 `Private/`):
 
 ```bash
-logos-scaffold wallet -- account new public
-logos-scaffold wallet -- account new private
+lgs wallet -- account new public
+lgs wallet -- account new private
 ```
 
 A private execution pays its fee from the private account, inside the proof,
 so fund it first:
 
 ```bash
-logos-scaffold wallet topup --address Private/<private_id>
+lgs wallet topup --address Private/<private_id>
 ```
 
 Then:
@@ -92,9 +94,9 @@ comment at the top of each `src/bin/run_*.rs`).
 ## Check the result
 
 ```bash
-logos-scaffold wallet -- account get --account-id Public/<public_id> --scope all
-logos-scaffold wallet -- account sync-private
-logos-scaffold wallet -- account get --account-id Private/<private_id> --scope all
+lgs wallet -- account get --account-id Public/<public_id> --scope all
+lgs wallet -- account sync-private
+lgs wallet -- account get --account-id Private/<private_id> --scope all
 ```
 
 `--scope all` lists the record each program keeps on the account (by
@@ -109,23 +111,23 @@ accounts, then `account get` shows them. A write lands with the next block
 ## Everyday commands
 
 ```bash
-logos-scaffold run [--watch] [--reset]   # build → localnet → topup → deploy
-logos-scaffold build                     # programs and runners
-logos-scaffold deploy [program]          # prints each program's address
-logos-scaffold wallet topup              # fund the default account
-logos-scaffold localnet logs --tail 200  # sequencer log
-logos-scaffold localnet reset --yes      # fresh chain
-logos-scaffold doctor
+lgs run [--watch] [--reset]   # build → localnet → topup → deploy
+lgs build                     # programs and runners
+lgs deploy [program]          # prints each program's address
+lgs wallet topup              # fund the default account
+lgs localnet logs --tail 200  # sequencer log
+lgs localnet reset --yes      # fresh chain
+lgs doctor
 ```
 
 ## Troubleshooting
 
-- The localnet does not start: `logos-scaffold localnet logs --tail 200`.
+- The localnet does not start: `lgs localnet logs --tail 200`.
 - A localnet restart is slow: the sequencer replays its whole chain first (it
-  takes longer the longer the localnet has run). `logos-scaffold localnet reset
+  takes longer the longer the localnet has run). `lgs localnet reset
   --yes` starts a fresh chain; deploy again afterwards.
 - Port 3040 is taken by another process: stop it, or set `[localnet].port` in
-  `scaffold.toml` and run `logos-scaffold setup` so the wallet follows.
-- A runner or deploy fails for fees: `logos-scaffold wallet topup`.
-- Shareable diagnostics: `logos-scaffold report` (inspect the archive before
+  `scaffold.toml` and run `lgs setup` so the wallet follows.
+- A runner or deploy fails for fees: `lgs wallet topup`.
+- Shareable diagnostics: `lgs report` (inspect the archive before
   posting it publicly).

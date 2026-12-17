@@ -379,6 +379,11 @@ fn cmd_new_default(
     }
     println!("Template variant: {}", cfg.framework.kind);
     println!("AI skills installed under .claude/skills/, .cursor/rules/, and AGENTS.md.");
+    println!();
+    println!("Next steps:");
+    println!("  cd {}", cmd.name);
+    println!("  lgs run         # build, start localnet, top up wallet, deploy");
+    println!("  lgs --help      # everything else (`lgs` is short for `logos-scaffold`)");
 
     Ok(())
 }

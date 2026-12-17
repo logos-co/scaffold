@@ -110,7 +110,7 @@ pub(crate) struct WalletRuntimeContext {
 }
 
 /// When `wallet_config.json` omits `sequencer_addr`, RPC calls should target the same host/port
-/// as `logos-scaffold localnet` (`[localnet] port` in `scaffold.toml`, default 3040).
+/// as `lgs localnet` (`[localnet] port` in `scaffold.toml`, default 3040).
 pub(crate) fn default_sequencer_http_url_for_project(project: &Project) -> String {
     format!("http://127.0.0.1:{}", project.config.localnet.port)
 }
@@ -120,7 +120,7 @@ pub(crate) fn load_wallet_runtime(project: &Project) -> DynResult<WalletRuntimeC
     let wallet_binary = lez.join(WALLET_BIN_REL_PATH);
     if !wallet_binary.exists() {
         bail!(
-            "missing wallet binary at {}. Run `logos-scaffold setup`.",
+            "missing wallet binary at {}. Run `lgs setup`.",
             wallet_binary.display()
         );
     }
@@ -128,7 +128,7 @@ pub(crate) fn load_wallet_runtime(project: &Project) -> DynResult<WalletRuntimeC
     let wallet_home = project.root.join(&project.config.wallet_home_dir);
     if !wallet_home.exists() {
         bail!(
-            "missing wallet home at {}. Run `logos-scaffold setup` first.",
+            "missing wallet home at {}. Run `lgs setup` first.",
             wallet_home.display()
         );
     }
@@ -149,7 +149,7 @@ fn read_wallet_config(wallet_home: &Path) -> DynResult<(PathBuf, Value)> {
     let path = wallet_home.join(WALLET_CONFIG_FILE);
     if !path.exists() {
         bail!(
-            "missing wallet config at '{}'. Run `logos-scaffold setup`.",
+            "missing wallet config at '{}'. Run `lgs setup`.",
             path.display()
         );
     }
@@ -250,7 +250,7 @@ pub(crate) fn read_default_wallet_address(project_root: &Path) -> DynResult<Opti
             let value = rest.trim();
             if value.is_empty() {
                 bail!(
-                    "default wallet at {} is empty. Run `logos-scaffold wallet default set <address>`.",
+                    "default wallet at {} is empty. Run `lgs wallet default set <address>`.",
                     state_path.display()
                 );
             }
@@ -263,7 +263,7 @@ pub(crate) fn read_default_wallet_address(project_root: &Path) -> DynResult<Opti
     }
 
     bail!(
-        "wallet state at {} is malformed. Expected `default_address=<address>`. Run `logos-scaffold wallet default set <address>`.",
+        "wallet state at {} is malformed. Expected `default_address=<address>`. Run `lgs wallet default set <address>`.",
         state_path.display()
     )
 }
@@ -281,7 +281,7 @@ pub(crate) fn resolve_wallet_address(
     }
 
     bail!(
-        "wallet topup requires a destination address.\nNext step: run `logos-scaffold wallet list` to inspect available wallets, then run `logos-scaffold wallet default set <address>` or pass `--address <address>`."
+        "wallet topup requires a destination address.\nNext step: run `lgs wallet list` to inspect available wallets, then run `lgs wallet default set <address>` or pass `--address <address>`."
     )
 }
 
@@ -646,7 +646,7 @@ fn map_ureq_error(err: ureq::Error) -> RpcReachabilityError {
 
 pub(crate) fn sequencer_unreachable_hint(sequencer_addr: &str) -> String {
     format!(
-        "sequencer appears unavailable at {sequencer_addr}\nRun `logos-scaffold localnet start`.\nAnother project's sequencer may already be running and may not match this project."
+        "sequencer appears unavailable at {sequencer_addr}\nRun `lgs localnet start`.\nAnother project's sequencer may already be running and may not match this project."
     )
 }
 

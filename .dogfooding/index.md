@@ -27,7 +27,7 @@ and builds and launches `.lgx` modules in isolated basecamp profiles. Details:
 | [Example runners](features/example-runners.md) | cli | 0 | 2 | 1 |
 | [spel template](features/spel-template.md) | cli | 0 | 4 | 0 |
 | [Diagnostics](features/diagnostics.md) | cli | 0 | 2 | 2 |
-| [CLI basics](features/cli-basics.md) | cli | 0 | 2 | 2 |
+| [CLI basics](features/cli-basics.md) | cli | 0 | 2 | 3 |
 | [AI skills](features/ai-skills.md) | cli | 0 | 0 | 2 |
 | [Test-node lifecycle](features/test-node-lifecycle.md) | cli | 0 | 4 | 2 |
 | [Test-node RPC](features/test-node-rpc.md) | cli | 0 | 5 | 1 |

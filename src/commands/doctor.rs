@@ -23,10 +23,10 @@ use crate::project::{load_project, resolve_cache_root, resolve_repo_path};
 use crate::state::read_localnet_state;
 use crate::DynResult;
 
-const STEP_SETUP: &str = "logos-scaffold setup";
-const STEP_LOCALNET_START: &str = "logos-scaffold localnet start";
+const STEP_SETUP: &str = "lgs setup";
+const STEP_LOCALNET_START: &str = "lgs localnet start";
 const STEP_EXPORT_WALLET_HOME: &str = "export LEE_WALLET_HOME_DIR=$(pwd)/.scaffold/wallet";
-const STEP_DOCTOR: &str = "logos-scaffold doctor";
+const STEP_DOCTOR: &str = "lgs doctor";
 
 pub(crate) fn cmd_doctor(as_json: bool) -> DynResult<()> {
     if as_json {
@@ -162,7 +162,7 @@ pub(crate) fn build_doctor_report(project: &Project) -> DynResult<DoctorReport> 
     rows.push(check_path(
         "spel binary",
         &spel.join(SPEL_BIN_REL_PATH),
-        "Run `logos-scaffold setup`",
+        "Run `lgs setup`",
     ));
 
     rows.push(check_spel_lez_alignment(&spel));
@@ -192,14 +192,14 @@ pub(crate) fn build_doctor_report(project: &Project) -> DynResult<DoctorReport> 
     rows.push(check_path(
         "sequencer binary",
         &lez.join(SEQUENCER_BIN_REL_PATH),
-        "Run `logos-scaffold setup`",
+        "Run `lgs setup`",
     ));
 
     let wallet_binary_path = lez.join(WALLET_BIN_REL_PATH);
     rows.push(check_path(
         "wallet binary",
         &wallet_binary_path,
-        "Run `logos-scaffold setup`",
+        "Run `lgs setup`",
     ));
 
     // Probe the sequencer port the project actually uses (`[localnet] port`,
@@ -210,7 +210,7 @@ pub(crate) fn build_doctor_report(project: &Project) -> DynResult<DoctorReport> 
     rows.push(check_port_warn(
         &format!("sequencer port {localnet_port}"),
         &format!("127.0.0.1:{localnet_port}"),
-        "Run `logos-scaffold localnet start` (required before running example binaries)",
+        "Run `lgs localnet start` (required before running example binaries)",
     ));
 
     if localnet_state_path.exists() {
@@ -227,14 +227,14 @@ pub(crate) fn build_doctor_report(project: &Project) -> DynResult<DoctorReport> 
                         let remediation = if running {
                             None
                         } else {
-                            Some("Run `logos-scaffold localnet start` (required before running example binaries)".to_string())
+                            Some("Run `lgs localnet start` (required before running example binaries)".to_string())
                         };
                         (status, format!("sequencer pid={pid} running={running}"), remediation)
                     }
                     None => (
                         CheckStatus::Warn,
                         "state file present but sequencer pid missing".to_string(),
-                        Some("Run `logos-scaffold localnet start` (required before running example binaries)".to_string()),
+                        Some("Run `lgs localnet start` (required before running example binaries)".to_string()),
                     ),
                 };
 
@@ -250,7 +250,7 @@ pub(crate) fn build_doctor_report(project: &Project) -> DynResult<DoctorReport> 
                 name: "runtime state file".to_string(),
                 detail: err.to_string(),
                 remediation: Some(
-                    "Recreate state via `logos-scaffold localnet start` (required before running example binaries)"
+                    "Recreate state via `lgs localnet start` (required before running example binaries)"
                         .to_string(),
                 ),
             }),
@@ -261,8 +261,7 @@ pub(crate) fn build_doctor_report(project: &Project) -> DynResult<DoctorReport> 
             name: "runtime state file".to_string(),
             detail: "missing .scaffold/state/localnet.state".to_string(),
             remediation: Some(
-                "Run `logos-scaffold localnet start` (required before running example binaries)"
-                    .to_string(),
+                "Run `lgs localnet start` (required before running example binaries)".to_string(),
             ),
         });
     }
@@ -276,7 +275,7 @@ pub(crate) fn build_doctor_report(project: &Project) -> DynResult<DoctorReport> 
             status: CheckStatus::Warn,
             name: "wallet network config".to_string(),
             detail: "missing .scaffold/wallet/wallet_config.json".to_string(),
-            remediation: Some("Run `logos-scaffold setup`".to_string()),
+            remediation: Some("Run `lgs setup`".to_string()),
         });
     }
 
@@ -314,7 +313,7 @@ pub(crate) fn build_doctor_report(project: &Project) -> DynResult<DoctorReport> 
                 name: "wallet usability".to_string(),
                 detail: format!("wallet cannot reach its configured sequencer at {addr}"),
                 remediation: Some(format!(
-                    "Run `logos-scaffold localnet start` if {addr} is this project's localnet, or point sequencer.sequencer_addr in .scaffold/wallet/wallet_config.json at it, then `logos-scaffold doctor`"
+                    "Run `lgs localnet start` if {addr} is this project's localnet, or point sequencer.sequencer_addr in .scaffold/wallet/wallet_config.json at it, then `lgs doctor`"
                 )),
             });
         } else {
@@ -346,7 +345,7 @@ pub(crate) fn build_doctor_report(project: &Project) -> DynResult<DoctorReport> 
                             one_line(&out.stderr)
                         ),
                         remediation: Some(
-                            "Run `logos-scaffold localnet start` (required before running example binaries), then `logos-scaffold doctor`"
+                            "Run `lgs localnet start` (required before running example binaries), then `lgs doctor`"
                                 .to_string(),
                         ),
                     });
@@ -356,7 +355,7 @@ pub(crate) fn build_doctor_report(project: &Project) -> DynResult<DoctorReport> 
                         name: "wallet usability".to_string(),
                         detail: one_line(&out.stderr),
                         remediation: Some(
-                            format!("Verify wallet config and run `{STEP_EXPORT_WALLET_HOME}`, then `logos-scaffold doctor`"),
+                            format!("Verify wallet config and run `{STEP_EXPORT_WALLET_HOME}`, then `lgs doctor`"),
                         ),
                     });
                 }
@@ -366,7 +365,7 @@ pub(crate) fn build_doctor_report(project: &Project) -> DynResult<DoctorReport> 
                 name: "wallet usability".to_string(),
                 detail: err.to_string(),
                 remediation: Some(
-                    format!("Verify wallet binary and run `{STEP_EXPORT_WALLET_HOME}`, then `logos-scaffold doctor`"),
+                    format!("Verify wallet binary and run `{STEP_EXPORT_WALLET_HOME}`, then `lgs doctor`"),
                 ),
             }),
         }
@@ -448,7 +447,7 @@ fn check_spel_lez_alignment(spel_path: &std::path::Path) -> CheckRow {
         return CheckRow {
             status: CheckStatus::Pass,
             name: "spel vendors matching LEZ".to_string(),
-            detail: "skipped: spel not cloned yet (run `logos-scaffold setup`)".to_string(),
+            detail: "skipped: spel not cloned yet (run `lgs setup`)".to_string(),
             remediation: None,
         };
     }
@@ -460,8 +459,7 @@ fn check_spel_lez_alignment(spel_path: &std::path::Path) -> CheckRow {
                 name: "spel vendors matching LEZ".to_string(),
                 detail: format!("could not read {}: {err}", manifest.display()),
                 remediation: Some(
-                    "Re-run `logos-scaffold setup` to refresh the vendored spel checkout"
-                        .to_string(),
+                    "Re-run `lgs setup` to refresh the vendored spel checkout".to_string(),
                 ),
             };
         }
@@ -541,7 +539,7 @@ fn derive_next_steps(rows: &[CheckRow]) -> Vec<String> {
     let mut include_localnet_start = false;
     let mut include_wallet_home = false;
     // Remediations that map to none of the canonical steps above (`Install
-    // `nix``, ``run `logos-scaffold basecamp setup``, …). Without these the
+    // `nix``, ``run `lgs basecamp setup``, …). Without these the
     // list collapses to the trailing re-run step alone, i.e. "next step: run
     // the command you just ran" — the check row carries the only actionable
     // text and the section that exists to surface it says nothing.
@@ -623,7 +621,7 @@ fn project_code_lez_row(project: &crate::model::Project) -> CheckRow {
         remediation: Some(format!(
             "Port the code to LEZ {tag} and set those dependencies to rev = \"{pin}\" \
              (LEZ's examples/program_deployment at that tag is the reference), or start a \
-             fresh project with `logos-scaffold new` and move your programs into it",
+             fresh project with `lgs new` and move your programs into it",
             tag = pin_tag.unwrap_or("at the pin"),
         )),
     }
@@ -645,7 +643,7 @@ fn wallet_network_row(cfg_text: &str, localnet_port: u16) -> CheckRow {
             // it never repairs an existing corrupt one.
             remediation: Some(
                 "Fix the JSON by hand, or delete .scaffold/wallet/wallet_config.json and run \
-                 `logos-scaffold setup` to recreate it"
+                 `lgs setup` to recreate it"
                     .to_string(),
             ),
         };
@@ -733,10 +731,7 @@ mod tests {
         assert!(matches!(row.status, CheckStatus::Warn));
         let remediation = row.remediation.expect("remediation");
         assert!(remediation.contains("delete"), "{remediation}");
-        assert!(
-            remediation.contains("logos-scaffold setup"),
-            "{remediation}"
-        );
+        assert!(remediation.contains("lgs setup"), "{remediation}");
     }
 
     fn warn_row(name: &str, remediation: Option<&str>) -> CheckRow {
@@ -756,14 +751,12 @@ mod tests {
     /// `basecamp setup`.
     #[test]
     fn next_steps_carry_a_remediation_that_maps_to_no_canonical_step() {
-        let steps = derive_next_steps(&[warn_row(
-            "basecamp state",
-            Some("run `logos-scaffold basecamp setup`"),
-        )]);
+        let steps =
+            derive_next_steps(&[warn_row("basecamp state", Some("run `lgs basecamp setup`"))]);
         assert_eq!(
             steps,
             vec![
-                "run `logos-scaffold basecamp setup`".to_string(),
+                "run `lgs basecamp setup`".to_string(),
                 STEP_DOCTOR.to_string(),
             ],
             "an unmapped remediation must reach the next-steps list, not be dropped in favor of a bare re-run"

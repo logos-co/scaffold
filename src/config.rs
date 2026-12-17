@@ -50,7 +50,7 @@ pub(crate) fn parse_config(text: &str) -> DynResult<Config> {
     if version == crate::migrate::PREVIOUS_SCHEMA_VERSION {
         bail!(
             "scaffold.toml uses schema {version:?}, from an older scaffold release stack. \
-             Run `logos-scaffold init` to migrate it to v{SCAFFOLD_TOML_SCHEMA_VERSION} (LEZ {lez}, \
+             Run `lgs init` to migrate it to v{SCAFFOLD_TOML_SCHEMA_VERSION} (LEZ {lez}, \
              spel {spel}, basecamp {basecamp}); existing settings are preserved.",
             lez = crate::constants::DEFAULT_LEZ.tag,
             spel = crate::constants::DEFAULT_SPEL.tag,
@@ -61,7 +61,7 @@ pub(crate) fn parse_config(text: &str) -> DynResult<Config> {
         bail!(
             "scaffold.toml has [scaffold].version = {version:?}; this build expects \
              {SCAFFOLD_TOML_SCHEMA_VERSION:?}. Files older than {previous:?} are no longer \
-             migrated: create a fresh project with `logos-scaffold new`.",
+             migrated: create a fresh project with `lgs new`.",
             previous = crate::migrate::PREVIOUS_SCHEMA_VERSION,
         );
     }
@@ -1754,10 +1754,10 @@ role = "project"
     fn rejects_old_versions_and_points_0_2_0_at_init() {
         let toml = minimal_current().replace("version = \"0.3.0\"", "version = \"0.1.1\"");
         let err = parse_config(&toml).unwrap_err();
-        assert!(err.to_string().contains("logos-scaffold new"), "{err}");
+        assert!(err.to_string().contains("lgs new"), "{err}");
         let toml = minimal_current().replace("version = \"0.3.0\"", "version = \"0.2.0\"");
         let err = parse_config(&toml).unwrap_err();
-        assert!(err.to_string().contains("logos-scaffold init"), "{err}");
+        assert!(err.to_string().contains("lgs init"), "{err}");
     }
 
     #[test]

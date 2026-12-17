@@ -16,7 +16,7 @@
 //! 3. `lgs completions <shell>` prints the script, for anything else.
 
 use std::fs;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -439,30 +439,20 @@ pub(crate) fn auto_install() {
 }
 
 fn auto_install_wanted() -> bool {
-    let off = |var: &str| std::env::var_os(var).is_some_and(|v| !v.is_empty() && v != "0");
-    !off(NO_AUTO_ENV) && !off("CI") && io::stdin().is_terminal() && io::stderr().is_terminal()
+    let off = std::env::var_os(NO_AUTO_ENV).is_some_and(|v| !v.is_empty() && v != "0");
+    !off && super::onboarding::interactive()
 }
 
 /// zsh with no writable `fpath` directory needs `lgs completions install`;
 /// say so once, not on every run.
-fn hint_once(shell: Shell, env: &Env) {
-    let marker = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| env.home.join(".cache"))
-        .join("logos-scaffold/completions-hint-shown");
-    if marker.exists() {
-        return;
-    }
-    if let Some(dir) = marker.parent() {
-        let _ = fs::create_dir_all(dir);
-    }
-    if fs::write(&marker, b"").is_ok() {
-        eprintln!(
+fn hint_once(shell: Shell, _env: &Env) {
+    super::onboarding::say_once(
+        "completions-hint",
+        &format!(
             "lgs: for Tab completion in {}, run `lgs completions install` once.",
             shell_name(shell)
-        );
-    }
+        ),
+    );
 }
 
 #[cfg(test)]
