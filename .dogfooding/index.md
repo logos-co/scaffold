@@ -85,6 +85,7 @@ doubt, rerun more, and always against a real sequencer (see [product.md](product
 | Guest build strategy (`[build]`, `--guest`, `build_methods_guests`, `DEFAULT_RISC0_DOCKER_TAG`, `GUEST_DOCKER_TARGET_DIR`) or deploy-side discovery (`GUEST_BIN_SEARCH_ROOTS`, `discover_program_binaries`) | BUILD-002 to BUILD-005, DEPLOY-001, DEPLOY-002, DEPLOY-005, DEPLOY-007. Bumping the docker tag changes every `program_id`: record the values before and after |
 | spel template scaffolding or generated outputs | [spel template](features/spel-template.md), CREATE-004 |
 | Argument parsing, help text or error messages | [CLI basics](features/cli-basics.md) |
+| Tab completion (`src/commands/completions.rs`, the automatic install, `completions install`) | DIAG-005 |
 | AI skill materialization (`apply_skills`, `skills/`, the frontmatter rewrite, the `AGENTS.md` template, `init` re-run) | [AI skills](features/ai-skills.md) |
 | `basecamp setup` (pin sync, lgpm build, seeding, idempotency), `[repos.basecamp.attr]`, `basecamp doctor` | [Basecamp setup](features/basecamp-setup.md) |
 | `[modules]` derivation, dependency resolution, sibling `--override-input`, `basecamp install` | BCMOD-001 to BCMOD-003 |

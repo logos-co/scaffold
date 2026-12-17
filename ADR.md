@@ -926,3 +926,29 @@ next, so the pacing is gone.
   program's core crate (`spel generate-idl`, driven by `make idl`).
   `[framework].kind = "lez-framework"` projects are refused with a porting
   hint.
+
+## Tab Completion Installs Itself
+
+A completion script that people have to find, generate and wire into their
+shell by hand is one most of them never get. Scaffold therefore keeps it
+installed for them: an interactive `lgs` run (both stdin and stderr are
+terminals, `CI` unset) writes the script for `$SHELL` into a directory that
+shell already loads completions from, and rewrites it when the scaffold
+version changes.
+
+The boundary is what makes this acceptable to do unasked:
+
+- Only completion directories are written, never an rc file:
+  bash-completion's user directory, fish's `completions`, oh-my-zsh's
+  `completions`, or a zsh `fpath` directory the user can already write (for
+  example Homebrew's `site-functions`).
+- A file without scaffold's version stamp is never overwritten.
+- It never fails or slows a command: the common case is one small file read,
+  and errors are swallowed.
+- Scripts, CI and pipes never trigger it, and
+  `LOGOS_SCAFFOLD_NO_AUTO_COMPLETIONS=1` turns it off.
+
+Where a shell has no such directory (plain zsh on Linux, bash without the
+bash-completion package), `lgs` prints a one-time hint and
+`lgs completions install` adds a single marked block to `~/.zshrc` or
+`~/.bashrc`: the rc change is always an explicit user action.

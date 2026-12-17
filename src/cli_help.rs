@@ -147,6 +147,11 @@ pub(crate) const EXAMPLES_REPORT: &str = r"Examples:
   logos-scaffold report --tail 1000";
 
 pub(crate) const EXAMPLES_COMPLETIONS: &str = r"Examples:
-  logos-scaffold completions bash
-  logos-scaffold completions zsh
-  lgs completions bash > ~/.local/share/bash-completion/completions/lgs";
+  lgs completions install
+  lgs completions install --shell zsh --dry-run
+  lgs completions fish > ~/.config/fish/completions/lgs.fish";
+
+pub(crate) const EXAMPLES_COMPLETIONS_INSTALL: &str = r"Examples:
+  lgs completions install
+  lgs completions install --shell bash
+  lgs completions install --dry-run";
