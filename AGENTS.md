@@ -35,7 +35,7 @@ If your task is to *use* scaffold rather than change it, read the skills in
 | `src/cli.rs` | clap definitions. The source of truth for flags. |
 | `templates/` | The `default` (bare LEZ) project template. The `spel` template lives in the spel repo; `lgs new --template spel` shells out to `spel init`. |
 | `skills/` | Agent skills, shipped into scaffolded projects. |
-| `tests/` | Integration tests driven through `assert_cmd`. |
+| `tests/` | Integration tests driven through `assert_cmd`. `tests/e2e/` is the end-to-end suite: the dogfooding scenarios against a real sequencer. |
 | `docs/` | User documentation. |
 
 ## Before you change anything
@@ -57,8 +57,10 @@ cargo +1.85 check --locked   # the `rust-version` in Cargo.toml
 
 `.github/workflows/ci.yml` is authoritative. Run them before opening a PR.
 Changes to templates, pins, or the `new`/`setup`/`build`/`doctor` paths also
-trigger the heavier `template-e2e.yml` and `guest-reproducibility.yml`; see
-their `paths:` filters.
+trigger the heavier `template-e2e.yml` and `guest-reproducibility.yml`, and
+merges to master that touch `src/`, `templates/`, `tests/e2e/` or `Cargo.lock`
+run `dogfood-e2e.yml` (the whole scenario suite, about an hour); see their
+`paths:` filters.
 
 ## Documentation rules
 
@@ -105,3 +107,8 @@ commit reviewed.
 
 "What to rerun after a change" in `.dogfooding/index.md` maps a change area to the scenarios
 to rerun.
+
+`tests/e2e/` is the same scenarios as a program (`LGS_E2E=1 cargo test --release --test e2e`,
+see `tests/e2e/README.md`). When you change, add or retire a scenario, change its function in
+`tests/e2e/scenarios/` and its entry in `tests/e2e/registry.rs` in the same change: `cargo
+test` fails when the two sides name different scenarios.
