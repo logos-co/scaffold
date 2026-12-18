@@ -101,11 +101,10 @@ fn check_project(cx: &Ctx, root: &Path) -> R {
 pub fn new_projects_ship_skills(cx: &Ctx) -> R {
     let (main, _) = fixtures::main_created(cx, false)?;
     check_project(cx, &main.root)?;
-    match fixtures::spel_created(cx, false) {
-        Ok((spel, _)) => check_project(cx, &spel.root)?,
-        Err(_) => cx.note("spel project not checked: the spel CLI is unavailable"),
-    }
-    Ok(())
+    // The spel project is SPEL-001's fixture: if it could not be created,
+    // this half never ran, so the scenario is blocked rather than passed.
+    let (spel, _) = fixtures::spel_created(cx, false)?;
+    check_project(cx, &spel.root)
 }
 
 /// SKILLS-002 — init refreshes skills idempotently and leaves team-owned ones alone

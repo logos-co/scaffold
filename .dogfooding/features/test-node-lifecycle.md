@@ -96,10 +96,12 @@ LEZ checkout under `DIR/repos/lez/<ref>` instead of the project's cache root, an
 ### Preconditions
 TNODE-001 and r0vm provisioned (see "Toolchain" in [product.md](../product.md)). For step 1,
 a second project that has never run `setup`, `prepare` or a test node (`lgs new` is enough;
-call it `$FRESH`): in a prepared project nothing is missing and the hint cannot show.
+call it `$FRESH`), looked at through an empty cache root: the LEZ checkout and sequencer
+binary live in the cache root, so on one where another project already prepared them
+nothing is missing and the hint cannot show.
 
 ### Steps
-1. `tn doctor --project "$FRESH"; echo "exit=$?"`
+1. `LOGOS_SCAFFOLD_CACHE_ROOT=$(mktemp -d) tn doctor --project "$FRESH"; echo "exit=$?"`
 2. `PJ=$(tn prepare --project "$P" --json); echo "$PJ"; tn doctor --project "$P" --json | jq .ok`
 3. Check the overrides without a second 20-minute sequencer build, by seeding the other cache
    root with a copy of the built checkout:

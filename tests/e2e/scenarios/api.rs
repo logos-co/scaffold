@@ -67,8 +67,10 @@ pub fn open_and_paths(cx: &Ctx) -> R {
         );
         check!(
             paths.wallet_home == p.path(".scaffold/wallet")
-                && paths.scaffold_toml == p.path("scaffold.toml"),
-            "API paths are not under the project: {paths:?}"
+                && paths.scaffold_toml == p.path("scaffold.toml")
+                && paths.localnet_home == p.path(".scaffold/localnet/home")
+                && paths.deployments == p.path(".scaffold/state/deployments.json"),
+            "API paths are not the project's (wallet home, localnet home, deployments record): {paths:?}"
         );
         check!(
             project.localnet_rpc_url() == format!("http://127.0.0.1:{}", super::localnet::PORT),
@@ -145,10 +147,14 @@ pub fn error_categories(cx: &Ctx) -> R {
                 crate::harness::fail!("a zero block timing returned {:?}", other.map(|n| n.info()))
             }
         }
-        check!(
-            pids_named("sequencer_servi") == before,
-            "a rejected timing still started a node"
-        );
+        if cfg!(target_os = "linux") {
+            check!(
+                pids_named("sequencer_servi") == before,
+                "a rejected timing still started a node"
+            );
+        } else {
+            cx.note("no-node-started check not run: the process-name probe is Linux-only");
+        }
         Ok(())
     })
 }
@@ -198,6 +204,10 @@ pub fn test_node_from_library(cx: &Ctx) -> R {
         );
         Ok(())
     })?;
+    if !cfg!(target_os = "linux") {
+        cx.note("no-sequencer-left-over check not run: the process-name probe is Linux-only");
+        return Ok(());
+    }
     std::thread::sleep(Duration::from_millis(500));
     // A stopped node is this process's child: it stays in the process table
     // as a zombie until this process exits, which `pids_named` leaves out.

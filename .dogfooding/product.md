@@ -120,8 +120,8 @@ everything once:
 
 1. **No project needed:** CLI-001, CLI-003, DIAG-005, API-002.
 2. **Create:** CREATE-001 (`dogfood-default`), then CREATE-003, CREATE-007, CREATE-008,
-   SKILLS-002. Start SPEL-001 early: it builds the spel CLI that CREATE-003 step 3,
-   CREATE-004 step 2 and SKILLS-001 reuse.
+   SKILLS-002. Run SPEL-001 right after BUILD-001, whose `setup` builds the spel CLI it
+   needs; CREATE-004 step 2 and SKILLS-001 reuse that CLI and project.
 3. **Main project (`dogfood-default`):** BUILD-001 → LOCALNET → BUILD-002/004 (or BUILD-005
    without Docker) → WALLET → DEPLOY → RUNNER → DIAG → TUI. CLI-006, CLI-008 step 2 and the
    test-node and API features use this project too. Stop localnet before TRPC-007 and
@@ -322,7 +322,7 @@ faster):
 | `test-node prepare` alone (sequencer only) | 20–25 min |
 | First `build --guest local` of a project (also installs the template's Rust 1.98.1 through rustup) | 9 min |
 | First docker guest build | pulls a ~1.7 GB image, then several minutes |
-| First `build idl` of a spel project | 5 min |
+| `build idl` of a spel project (reads source, compiles nothing) | about a second |
 | First spel `build` | 5–15 min |
 | `deploy` of the default template (five programs through `spel deploy`) | 1 min |
 | Cold `basecamp setup` without the trusted binary cache | builds a Qt closure |

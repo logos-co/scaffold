@@ -11,11 +11,27 @@ use crate::scenarios::*;
 
 pub struct Scenario {
     pub id: &'static str,
+    /// `Some(step)` for a later part of a scenario that is already listed:
+    /// steps that must run at another point of the run (on an older chain,
+    /// say). Its verdict is merged into the scenario's row.
+    pub part: Option<&'static str>,
     pub run: fn(&Ctx) -> R,
 }
 
 const fn sc(id: &'static str, run: fn(&Ctx) -> R) -> Scenario {
-    Scenario { id, run }
+    Scenario {
+        id,
+        part: None,
+        run,
+    }
+}
+
+const fn later(id: &'static str, step: &'static str, run: fn(&Ctx) -> R) -> Scenario {
+    Scenario {
+        id,
+        part: Some(step),
+        run,
+    }
 }
 
 /// Automated scenarios, in run order. The order follows the run plan in
@@ -25,7 +41,7 @@ pub const SCENARIOS: &[Scenario] = &[
     sc("CLI-001", cli::help_version_unknown),
     sc("CLI-003", cli::outside_project),
     sc("DIAG-005", diag::completions),
-    // Creation.
+    // Creation, and cheap side projects that stop before any build.
     sc("CREATE-001", create::default_project),
     sc("CREATE-003", create::templates_and_alias),
     sc("CREATE-007", create::init_adopts),
@@ -35,11 +51,13 @@ pub const SCENARIOS: &[Scenario] = &[
     sc("BCLAUNCH-005", basecamp::paths_pure),
     sc("TNODE-001", tnode::pins),
     sc("BUILD-003", build::missing_docker_toolchain),
-    sc("CREATE-004", create::vendor_deps),
     sc("CREATE-005", create::cache_isolation),
-    sc("BUILD-006", build::prebuilt_sequencer),
-    // The main project: one setup, one build, one localnet, one deploy.
+    // The main project: one setup (LEZ and spel), one build, one localnet.
     sc("BUILD-001", build::setup_builds_toolchain),
+    // The spel CLI `setup` built: SPEL-001 owns the spel project the next
+    // two reuse.
+    sc("SPEL-001", spel::create),
+    sc("CREATE-004", create::vendor_deps),
     sc("SKILLS-001", skills::new_projects_ship_skills),
     sc("CLI-006", cli::quiet_mode),
     sc("CLI-008", cli::closed_pipe),
@@ -59,7 +77,6 @@ pub const SCENARIOS: &[Scenario] = &[
     sc("DEPLOY-006", deploy::unreachable_sequencer),
     sc("DEPLOY-007", deploy::artefact_ranking),
     sc("RUNNER-001", runner::public_runners),
-    sc("RUNNER-003", runner::bad_input),
     sc("RUNNER-004", runner::private_runner),
     sc("RUNNER-005", runner::tail_call),
     sc("DIAG-001", diag::doctor_checks),
@@ -79,8 +96,10 @@ pub const SCENARIOS: &[Scenario] = &[
     sc("API-001", api::open_and_paths),
     sc("API-003", api::error_categories),
     sc("API-004", api::test_node_from_library),
+    // The main chain is now old enough for a restart to replay it.
+    later("LOCALNET-001", "step 3", localnet::restart_replay),
     sc("TRPC-007", trpc::real_transaction),
-    // These wipe the chain, so they close the main project's block.
+    // These wipe the main project's chain, so they close its block.
     sc("LOCALNET-006", localnet::reset),
     sc("LOCALNET-007", localnet::start_failures),
     // A second, fresh project for the one-command inner loop.
@@ -97,9 +116,8 @@ pub const SCENARIOS: &[Scenario] = &[
     sc("TUI-006", tui::quit_and_no_terminal),
     sc("TUI-007", tui::rendering),
     sc("TUI-002", tui::keys_run_commands),
-    // The spel template.
-    sc("SPEL-001", spel::create),
-    sc("SPEL-003", spel::idl_and_client),
+    // The spel project.
+    sc("SPEL-003", spel::idl),
     sc("SPEL-002", spel::setup_and_build),
     sc("SPEL-005", spel::deploy_and_invoke),
 ];
@@ -135,7 +153,7 @@ pub const MANUAL: &[(&str, &str)] = &[
 ];
 
 const BASECAMP_APP: &str =
-    "needs the basecamp app built with Nix (about 5 GB of RAM or the Logos binary cache) and a module project";
+    "needs the basecamp app built with Nix (about 10 GB of RAM, or basecamp's CI build from the Logos binary cache) and a module project";
 const BASECAMP_GUI: &str =
     "needs the basecamp app and a graphical session; the checks are on windows and a second profile";
 
@@ -189,8 +207,22 @@ pub fn context(repo: &Path) -> BTreeMap<String, Meta> {
 pub fn sync_problems(ctx: &BTreeMap<String, Meta>) -> Vec<String> {
     let mut problems = Vec::new();
     let mut seen = BTreeSet::new();
+    for s in SCENARIOS.iter().filter(|s| s.part.is_some()) {
+        let first = SCENARIOS
+            .iter()
+            .position(|o| o.id == s.id && o.part.is_none());
+        let this = SCENARIOS.iter().position(|o| std::ptr::eq(o, s));
+        if first.is_none() || first > this {
+            problems.push(format!(
+                "{} ({}) in tests/e2e/registry.rs is a later part of a scenario that is not listed before it",
+                s.id,
+                s.part.unwrap_or_default()
+            ));
+        }
+    }
     for id in SCENARIOS
         .iter()
+        .filter(|s| s.part.is_none())
         .map(|s| s.id)
         .chain(MANUAL.iter().map(|m| m.0))
     {
@@ -211,6 +243,22 @@ pub fn sync_problems(ctx: &BTreeMap<String, Meta>) -> Vec<String> {
         }
     }
     problems
+}
+
+/// Release-stack facts in `scenarios::stack` that the repository no longer
+/// states (a stack bump that did not update the suite).
+pub fn stack_problems(repo: &Path) -> Vec<String> {
+    stack::SOURCES
+        .iter()
+        .filter(|(value, file)| {
+            !fs::read_to_string(repo.join(file))
+                .unwrap_or_default()
+                .contains(value)
+        })
+        .map(|(value, file)| {
+            format!("tests/e2e/scenarios/mod.rs `stack` says {value:?}, which {file} no longer contains (a release-stack bump?)")
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -238,6 +286,40 @@ struct Row {
     note: String,
     detail: String,
     secs: f64,
+}
+
+impl Row {
+    /// Fold a later part's result into the scenario's row. A part the host
+    /// cannot run becomes a note; otherwise the worse verdict wins.
+    fn merge(&mut self, step: &str, part: Row) {
+        let rank = |s: Status| match s {
+            Status::Passed => 0,
+            Status::Skipped => 1,
+            Status::Blocked => 2,
+            Status::Failed => 3,
+        };
+        self.secs += part.secs;
+        let mut add_note = |text: String| {
+            if !text.is_empty() {
+                if !self.note.is_empty() {
+                    self.note.push_str("; ");
+                }
+                self.note.push_str(&text);
+            }
+        };
+        match part.status {
+            Status::Passed => add_note(part.note),
+            Status::Skipped => add_note(format!("{step} not run: {}", part.note)),
+            _ => {
+                if rank(part.status) >= rank(self.status) {
+                    self.status = part.status;
+                    self.note = format!("{step}: {}", part.note);
+                }
+                self.detail
+                    .push_str(&format!("\n--- {step}\n{}", part.detail));
+            }
+        }
+    }
 }
 
 fn env_path(name: &str) -> Option<PathBuf> {
@@ -274,7 +356,8 @@ pub fn main() -> i32 {
     // Anything starting with `-` is a libtest flag some tool passed along.
     let filters: Vec<String> = args.into_iter().filter(|a| !a.starts_with('-')).collect();
 
-    let problems = sync_problems(&ctx);
+    let mut problems = sync_problems(&ctx);
+    problems.extend(stack_problems(&repo));
     if !problems.is_empty() {
         eprintln!("e2e: the suite and .dogfooding/ disagree:");
         for p in &problems {
@@ -284,7 +367,7 @@ pub fn main() -> i32 {
     }
 
     if list {
-        for s in SCENARIOS {
+        for s in SCENARIOS.iter().filter(|s| s.part.is_none()) {
             let m = &ctx[s.id];
             println!("auto    {:<13} {}  {}", s.id, m.priority, m.title);
         }
@@ -298,7 +381,7 @@ pub fn main() -> i32 {
     if std::env::var("LGS_E2E").map(|v| v != "1").unwrap_or(true) {
         println!(
             "e2e: {} scenarios automated, {} manual, in sync with .dogfooding/. Set LGS_E2E=1 to run them (see tests/e2e/README.md).",
-            SCENARIOS.len(),
+            SCENARIOS.iter().filter(|s| s.part.is_none()).count(),
             MANUAL.len()
         );
         return 0;
@@ -349,7 +432,11 @@ pub fn main() -> i32 {
     let started = Instant::now();
     let mut rows: Vec<Row> = Vec::new();
     for s in SCENARIOS.iter().filter(|s| selected(s.id, &filters)) {
-        cx.begin(s.id);
+        let label = match s.part {
+            Some(step) => format!("{} ({step})", s.id),
+            None => s.id.to_string(),
+        };
+        cx.begin(&label.replace(' ', "-").replace(['(', ')'], ""));
         let t = Instant::now();
         let result = (s.run)(&cx);
         let secs = t.elapsed().as_secs_f64();
@@ -360,11 +447,11 @@ pub fn main() -> i32 {
             Err(Stop::Blocked(m)) => (Status::Blocked, one_line(&m), m),
             Err(Stop::Skip(m)) => (Status::Skipped, one_line(&m), m),
         };
-        cx.log(&format!("=== {}: {}\n{}", s.id, status.word(), detail));
+        cx.log(&format!("=== {label}: {}\n{}", status.word(), detail));
         println!(
             "{:<8} {:<13} {:>6.1}s  {}",
             status.word(),
-            s.id,
+            label,
             secs,
             if status == Status::Passed {
                 note.clone()
@@ -377,13 +464,17 @@ pub fn main() -> i32 {
                 println!("         | {line}");
             }
         }
-        rows.push(Row {
+        let row = Row {
             id: s.id,
             status,
             note,
             detail,
             secs,
-        });
+        };
+        match (s.part, rows.iter_mut().find(|r| r.id == s.id)) {
+            (Some(step), Some(prev)) => prev.merge(step, row),
+            _ => rows.push(row),
+        }
     }
     cx.localnet_down();
 
@@ -404,9 +495,40 @@ pub fn main() -> i32 {
 
     let bad = count(Status::Failed) + count(Status::Blocked);
     if user_work.is_none() && std::env::var_os("LGS_E2E_KEEP").is_none() && bad == 0 {
-        let _ = fs::remove_dir_all(&work);
+        // A green run in a temp dir is discarded, except the report just
+        // printed above.
+        discard_except(&work, &out);
+        if out.starts_with(&work) {
+            let _ = fs::remove_dir_all(cx.out.join("tmp"));
+        }
     }
     i32::from(bad > 0)
+}
+
+/// Remove `work`, keeping `keep` (and the directories leading to it) when it
+/// lies inside.
+fn discard_except(work: &Path, keep: &Path) {
+    let Ok(rel) = keep.strip_prefix(work) else {
+        let _ = fs::remove_dir_all(work);
+        return;
+    };
+    let mut dir = work.to_path_buf();
+    for part in rel.components() {
+        let next = dir.join(part);
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                if e.path() != next {
+                    let path = e.path();
+                    if path.is_dir() {
+                        let _ = fs::remove_dir_all(&path);
+                    } else {
+                        let _ = fs::remove_file(&path);
+                    }
+                }
+            }
+        }
+        dir = next;
+    }
 }
 
 fn write_report(cx: &Ctx, ctx: &BTreeMap<String, Meta>, rows: &[Row], summary: &str) {

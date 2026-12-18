@@ -8,6 +8,7 @@ use serde_json::Value;
 
 use crate::fixtures;
 use crate::harness::{check, Ctx, MovedAway, Project, Restore, R};
+use crate::scenarios::stack;
 use crate::scenarios::tnode::tn;
 
 /// The wallet binary the project uses.
@@ -53,21 +54,34 @@ pub fn set_sequencer_addr(p: &Project, addr: &str) -> R<Restore> {
         Ok(v) => v,
         Err(e) => crate::harness::blocked!("cannot parse {}: {e}", path.display()),
     };
-    if v["sequencers"][0]["sequencer_addr"].is_string() {
-        v["sequencers"][0]["sequencer_addr"] = Value::String(addr.into());
-    } else {
-        v["sequencer_addr"] = Value::String(addr.into());
-    }
+    // The key the LEZ v0.4 wallet reads.
+    v["sequencer"]["sequencer_addr"] = Value::String(addr.into());
     fs::write(&path, serde_json::to_string_pretty(&v).unwrap_or_default())
         .expect("write wallet config");
     Ok(guard)
+}
+
+/// The first number after `balance` in wallet output, if any.
+pub fn balance_in(text: &str) -> Option<u128> {
+    let lower = text.to_lowercase();
+    let at = lower.find("balance")?;
+    let digits: String = lower[at..]
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().ok()
 }
 
 /// WALLET-001 — Top up the default wallet without an address
 pub fn topup_default(cx: &Ctx) -> R {
     let (p, out) = fixtures::main_topped_up(cx, true)?;
     out.lacks("no destination configured")?
-        .has("pinata claim")?;
+        .has("auth-transfer send")?
+        .has(&format!("--from Public/{}", stack::DEV_FUNDER))?
+        .has("wallet topup complete")?
+        .has("dev funder transfer")?
+        .has("Tx:")?;
     let Some(addr) = p.default_address() else {
         crate::harness::fail!("wallet.state has no default_address after topup");
     };
@@ -75,12 +89,34 @@ pub fn topup_default(cx: &Ctx) -> R {
         .lgs(&p.root, &["-q", "wallet", "--", "account", "list"])
         .run();
     list.ok()?;
+    for account in [addr.as_str(), stack::DEV_FUNDER] {
+        check!(
+            list.stdout
+                .lines()
+                .any(|l| l.contains(&format!("Public/{account}"))),
+            "Public/{account} is not listed by the project wallet:\n{}",
+            list.stdout
+        );
+    }
+    let get = cx
+        .lgs(
+            &p.root,
+            &[
+                "-q",
+                "wallet",
+                "--",
+                "account",
+                "get",
+                "--account-id",
+                &format!("Public/{addr}"),
+            ],
+        )
+        .run();
+    get.ok()?;
     check!(
-        list.stdout
-            .lines()
-            .any(|l| l.starts_with("/ ") && l.contains(&addr)),
-        "the default address {addr} is not a stored (`/ `) account:\n{}",
-        list.stdout
+        balance_in(&get.stdout).is_some_and(|b| b >= 10_000_000_000),
+        "the default account's balance is not at least 10000000000 after a topup:\n{}",
+        get.stdout
     );
     Ok(())
 }
@@ -111,10 +147,11 @@ pub fn list_and_passthrough(cx: &Ctx) -> R {
         .unwrap_or_default();
     check!(
         accounts.iter().any(|a| a.contains(&addr))
+            && accounts.iter().any(|a| a.contains(stack::DEV_FUNDER))
             && accounts
                 .iter()
-                .all(|a| a.starts_with('/') && (a.contains("Public/") || a.contains("Private/"))),
-        "`wallet list --json` accounts are not exactly the account lines: {accounts:?}"
+                .all(|a| a.contains("Public/") || a.contains("Private/")),
+        "`wallet list --json` accounts are not exactly the account lines (default and dev funder included): {accounts:?}"
     );
 
     // Passthrough runs the project wallet on the project wallet home.
@@ -206,10 +243,13 @@ pub fn default_address(cx: &Ctx) -> R {
 pub fn dry_run_and_target(cx: &Ctx) -> R {
     let (p, _) = fixtures::main_topped_up(cx, false)?;
     let dry = cx.lgs(&p.root, &["wallet", "topup", "--dry-run"]).run();
-    dry.ok()?.has("pinata claim")?.has(&format!(
-        "planned network: local sequencer (http://127.0.0.1:{})",
-        super::localnet::PORT
-    ))?;
+    dry.ok()?
+        .has("auth-transfer send")?
+        .has("planned method: dev funder transfer")?
+        .has(&format!(
+            "planned network: local sequencer (http://127.0.0.1:{})",
+            super::localnet::PORT
+        ))?;
     let v = cx
         .lgs(&p.root, &["wallet", "topup", "--dry-run", "--json"])
         .run()
@@ -242,16 +282,16 @@ pub fn dry_run_and_target(cx: &Ctx) -> R {
 pub fn password_override(cx: &Ctx) -> R {
     let (p, _) = fixtures::main_topped_up(cx, false)?;
     let bin = wallet_bin(cx, &p)?;
-    let record = cx.out.join("logs/WALLET-007-stdin.log");
+    let record = cx.out.join("logs/WALLET-007-pw.log");
     let _ = fs::remove_file(&record);
     let Some(moved) = MovedAway::new(&bin) else {
         crate::harness::blocked!("cannot move {} aside", bin.display());
     };
-    // A wrapper that records what the wallet is sent on stdin, then runs it.
+    // A wrapper that records the password the wallet gets, then runs it.
     fs::write(
         &bin,
         format!(
-            "#!/bin/bash\nIN=$(cat)\necho \"args=$* stdin=[$IN]\" >> '{}'\necho \"$IN\" | exec '{}' \"$@\"\n",
+            "#!/bin/bash\necho \"args=$* pw=[${{LEE_WALLET_PASSWORD-unset}}]\" >> '{}'\nexec '{}' \"$@\"\n",
             record.display(),
             moved.moved_to().display()
         ),
@@ -259,9 +299,8 @@ pub fn password_override(cx: &Ctx) -> R {
     .expect("write wallet wrapper");
     fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod wrapper");
 
-    cx.lgs(&p.root, &["doctor"])
+    cx.lgs(&p.root, &["wallet", "--", "--version"])
         .env("LOGOS_SCAFFOLD_WALLET_PASSWORD", "custom-pw")
-        .timeout(300)
         .run();
     let custom = fs::read_to_string(&record).unwrap_or_default();
     let _ = fs::remove_file(&record);
@@ -270,18 +309,16 @@ pub fn password_override(cx: &Ctx) -> R {
     drop(moved);
 
     check!(
-        custom.contains("args=check-health stdin=[custom-pw]"),
-        "doctor's wallet health check did not send LOGOS_SCAFFOLD_WALLET_PASSWORD:\n{custom}"
+        custom.lines().any(|l| l.ends_with("pw=[custom-pw]")),
+        "`wallet --` did not pass LOGOS_SCAFFOLD_WALLET_PASSWORD as LEE_WALLET_PASSWORD:\n{custom}"
     );
-    let default_line = default
+    let health = default
         .lines()
         .find(|l| l.starts_with("args=check-health"))
         .unwrap_or("");
     check!(
-        !default_line.is_empty()
-            && !default_line.contains("custom-pw")
-            && !default_line.ends_with("stdin=[]"),
-        "without the variable the wallet should get the built-in password: {default_line:?}"
+        health.ends_with("pw=[]"),
+        "without the variable doctor's check-health should get an empty (set) password: {health:?}\n{default}"
     );
     Ok(())
 }

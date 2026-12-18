@@ -268,9 +268,6 @@ pub fn status_agrees(cx: &Ctx) -> R {
 pub fn keys_run_commands(cx: &Ctx) -> R {
     let (p, _) = fixtures::run_project(cx, false)?;
     stop_localnet(cx, &p)?;
-    // The chain is shared with the main project; the reset below wipes it.
-    cx.forget("main: wallet topup");
-    cx.forget("main: deploy");
     let n = programs(&p).len();
     let tui = Tui::start(cx, &p)?;
     let cli_ready = || -> R<bool> { Ok(cx.localnet_status(&p)?["ready"] == true) };

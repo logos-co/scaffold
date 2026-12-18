@@ -236,7 +236,7 @@ RUN-001.
 2. Start `"$SCAFFOLD_BIN" run --watch --no-post-deploy > /tmp/watch.log 2>&1 &` and wait for
    `===> watching <root> for changes` in the log.
 3. `touch README.md; sleep 5; grep -c '^\[1/' /tmp/watch.log`, then add a comment line to
-   `methods/guest/src/bin/hello_world_with_move_function.rs`, wait for the second
+   `methods/guest/src/bin/hello_world.rs`, wait for the second
    `Sequencer:` summary line in the log (the re-run is done; `===> watching` is printed
    only once), and count again.
 4. Stop the watcher with `pgrep -x logos-scaffold | xargs kill`, and revert the edit.
@@ -247,9 +247,10 @@ RUN-001.
   detected, re-running pipeline` appears once).
 
 ### Notes
-Edit a program that no other program calls. A change to a tail-call callee (`hello_world`,
-`hello_world_with_authorization`) changes its program id, `build` rewrites the id embedded in
-the caller's source, and the watcher reacts to that write with one more re-run.
+`hello_world` is a tail-call callee. Up to scaffold 0.5 `build` rewrote a callee's id into its
+callers' source, and the watcher reacted to that write with a second re-run; the template's
+runners now take binary paths and nothing rewrites source, so one edit must give exactly one
+re-run.
 
 ## RUN-010 — Hooks get the program id and guest path on a single-program project
 

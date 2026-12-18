@@ -187,6 +187,23 @@ pub fn closed_pipe(cx: &Ctx) -> R {
     for args in ["--help", "completions zsh", "test-node start --help"] {
         piped(&dir, args)?;
     }
+
+    // Step 3: an error written to the closed pipe too (stderr into the same
+    // pipe), outside a project. Repeated: the outcome depends on timing.
+    let o = cx
+        .sh(
+            &dir,
+            "for i in 1 2 3 4 5; do \"$LGS\" doctor 2>&1 | head -c1 >/dev/null; echo \"status=${PIPESTATUS[0]}\"; done",
+        )
+        .run();
+    o.ok()?;
+    for status in o.stdout.lines() {
+        check!(
+            status == "status=141" || status == "status=1",
+            "`doctor 2>&1 | head -c1` outside a project ended with {status} (expected 141, or 1 when the error fit in the pipe)"
+        );
+    }
+
     let (p, _) = fixtures::main_setup(cx, false)?;
     piped(&p.root, "doctor")
 }

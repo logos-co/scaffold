@@ -57,8 +57,10 @@ cargo +1.85 check --locked   # the `rust-version` in Cargo.toml
 
 `.github/workflows/ci.yml` is authoritative. Run them before opening a PR.
 Changes to templates, pins, or the `new`/`setup`/`build`/`doctor` paths also
-trigger the heavier `template-e2e.yml` and `guest-reproducibility.yml`; see
-their `paths:` filters.
+trigger the heavier `template-e2e.yml` and `guest-reproducibility.yml`, and
+merges to master that touch `src/`, `templates/`, `tests/e2e/` or `Cargo.lock`
+run `dogfood-e2e.yml` (the whole scenario suite, about an hour); see their
+`paths:` filters.
 
 ## Documentation rules
 

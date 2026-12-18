@@ -4,14 +4,14 @@ use std::fs;
 
 use crate::fixtures::{self, BUILD_TIMEOUT};
 use crate::harness::{check, tail, Ctx, Out, Project, Restore, R};
+use crate::scenarios::deploy::{deployments, printed_ids};
 use crate::scenarios::localnet::PORT;
 
-const HEADERS: [&str; 5] = [
-    "[1/5] Building",
-    "[2/5] Building IDL",
-    "[3/5] Ensuring localnet",
-    "[4/5] Topping up wallet",
-    "[5/5] Deploy",
+const HEADERS: [&str; 4] = [
+    "[1/4] Building",
+    "[2/4] Ensuring localnet",
+    "[3/4] Topping up wallet",
+    "[4/4] Deploy",
 ];
 
 fn in_order(out: &Out, needles: &[&str]) -> R {
@@ -43,7 +43,10 @@ pub fn bare_run(cx: &Ctx) -> R {
         &out,
         &[
             "localnet ready (sequencer pid=",
-            "[5/5] Deploying programs",
+            "[3/4] Topping up wallet",
+            "wallet topup complete",
+            "Tx:",
+            "[4/4] Deploying programs",
             "program_id:",
             "Deployed programs:",
             "Sequencer:",
@@ -53,13 +56,27 @@ pub fn bare_run(cx: &Ctx) -> R {
         p.default_address().is_some(),
         "`run` left the project without a default wallet"
     );
+    // Every program's printed id is recorded, and the summary names it.
+    let recorded = deployments(&p)?;
+    let programs = crate::scenarios::build::programs(&p);
+    check!(
+        recorded.len() == programs.len(),
+        "deployments.json records {recorded:?} for programs {programs:?}"
+    );
+    for id in printed_ids(&out) {
+        check!(
+            recorded.values().any(|v| *v == id),
+            "printed program_id {id} is not in deployments.json: {recorded:?}"
+        );
+    }
     // From a subdirectory it anchors at the project root.
     let sub = cx
         .lgs(&p.path("src"), &["run", "--no-post-deploy"])
         .timeout(BUILD_TIMEOUT)
         .run();
     sub.ok()?
-        .lacks("must be run inside a logos-scaffold project")?;
+        .lacks("must be run inside a logos-scaffold project")?
+        .has("Deploy skipped")?;
     in_order(&sub, &HEADERS)
 }
 
@@ -78,9 +95,8 @@ pub fn rerun(cx: &Ctx) -> R {
     let config: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(p.wallet_config()).unwrap_or_default())
             .unwrap_or_default();
-    let target = config["sequencers"][0]["sequencer_addr"]
+    let target = config["sequencer"]["sequencer_addr"]
         .as_str()
-        .or(config["sequencer_addr"].as_str())
         .unwrap_or_default()
         .to_string();
     let line = out
@@ -93,6 +109,13 @@ pub fn rerun(cx: &Ctx) -> R {
         !target.is_empty() && line.trim_start_matches("Sequencer:").trim() == target,
         "summary says {line:?} but the wallet targets {target:?}"
     );
+    // A skipped deploy still names the ids of the last real one.
+    for (program, id) in deployments(&p)? {
+        check!(
+            out.stdout.contains(&id),
+            "the summary of a dedup-skipped deploy does not name {program}'s recorded id {id}"
+        );
+    }
     Ok(())
 }
 
@@ -104,9 +127,9 @@ pub fn hooks(cx: &Ctx) -> R {
         r#"
 [run]
 post_deploy = [
-  "echo cwd=$(pwd)",
-  "echo seq=$SEQUENCER_URL idl=$SCAFFOLD_IDL_DIR root=$SCAFFOLD_PROJECT_ROOT",
-  "echo nssa=$NSSA_WALLET_HOME_DIR lee=$LEE_WALLET_HOME_DIR",
+  "pwd",
+  "echo seq=$SEQUENCER_URL root=$SCAFFOLD_PROJECT_ROOT",
+  "echo lee=$LEE_WALLET_HOME_DIR hw=$SCAFFOLD_PROGRAM_ID_hello_world",
   "echo topup=$SCAFFOLD_TOPUP_SKIPPED deploy=$SCAFFOLD_DEPLOY_SKIPPED",
   "echo pid=${SCAFFOLD_PROGRAM_ID:-unset} bin=${SCAFFOLD_GUEST_BIN:-unset}",
 ]
@@ -114,17 +137,23 @@ post_deploy = [
     );
     let out = run(cx, &p, &[]);
     out.ok()?
-        .has("[6/6] Running 5 post-deploy hook(s)")?
+        .has("[5/5] Running 5 post-deploy hook(s)")?
         .has("===> post_deploy[1/5]:")?
         .has("<=== post_deploy[5/5] OK")?;
     let root = p.root.to_string_lossy().into_owned();
-    let wallet = format!("{root}/.scaffold/wallet");
+    let hello = deployments(&p)?
+        .get("hello_world")
+        .cloned()
+        .unwrap_or_default();
+    check!(!hello.is_empty(), "deployments.json has no hello_world");
     let deploy_skipped = out.all().contains("Deploy skipped");
+    check!(
+        out.stdout.lines().any(|l| l == root),
+        "`pwd` in a hook did not print the project root {root}"
+    );
     for line in [
-        format!("cwd={root}"),
-        format!("seq=http://127.0.0.1:{PORT} idl={root}/"),
-        format!("root={root}"),
-        format!("nssa={wallet} lee={wallet}"),
+        format!("seq=http://127.0.0.1:{PORT} root={root}"),
+        format!("lee={root}/.scaffold/wallet hw={hello}"),
         format!("topup=0 deploy={}", u8::from(deploy_skipped)),
         "pid=unset bin=unset".to_string(),
     ] {
@@ -141,7 +170,7 @@ post_deploy = [
         .has("Running 2 post-deploy hook(s)")?
         .has("override")?
         .has("post-deploy hook exited with status 3")?
-        .lacks("cwd=")?;
+        .lacks("seq=")?;
     // No hooks: the summary instead.
     let none = run(cx, &p, &["--no-post-deploy"]);
     none.ok()?
@@ -186,16 +215,16 @@ post_deploy = ["echo topup=$SCAFFOLD_TOPUP_SKIPPED deploy=$SCAFFOLD_DEPLOY_SKIPP
     write(None);
     let out = run(cx, &p, &["--profile", "self-deploy"]);
     out.ok()?
-        .has("[4/6] Topping up wallet")?
-        .has("[5/6] Deploy skipped (`deploy = false` in the run profile")?
+        .has("[3/5] Topping up wallet")?
+        .has("[4/5] Deploy skipped (`deploy = false` in the run profile")?
         .has("topup=0 deploy=1")?;
 
     // No --profile: the default profile applies.
     write(Some("self-fund"));
     let out = run(cx, &p, &[]);
     out.ok()?
-        .has("[4/6] Topup skipped (`topup = false` in the run profile")?
-        .has("[5/6] Deploy")?
+        .has("[3/5] Topup skipped (`topup = false` in the run profile")?
+        .has("[4/5] Deploy")?
         .has("topup=1 deploy=")?
         .lacks("`deploy = false`")?;
 
@@ -216,16 +245,26 @@ pub fn reset(cx: &Ctx) -> R {
         .fails()?
         .within(10.0)?
         .has("cannot be used with")?;
-    // The chain is shared with the main project (same cache root and pin):
-    // what its fixtures put on chain is gone after this.
-    cx.forget("main: wallet topup");
-    cx.forget("main: deploy");
+    // Each project has its own chain: this one's reset leaves the main
+    // project's alone.
+    let old = p.default_address().unwrap_or_default();
     let out = run(cx, &p, &["--reset", "--no-post-deploy"]);
-    out.ok()?
-        .has("Resetting localnet")?
-        .has("[5/5] Deploying programs")?
-        .has("Failed: 0")?
-        .lacks("Deploy skipped")?;
+    out.ok()?;
+    in_order(
+        &out,
+        &[
+            "[2/4] Resetting localnet (wipes sequencer + wallet)...",
+            "default wallet: Public/",
+            "wallet topup complete",
+            "[4/4] Deploying programs",
+        ],
+    )?;
+    out.has("Failed: 0")?.lacks("Deploy skipped")?;
+    let new = p.default_address().unwrap_or_default();
+    check!(
+        !new.is_empty() && new != old,
+        "`run --reset` kept the old default account {old} instead of creating a new one"
+    );
     Ok(())
 }
 
@@ -239,10 +278,9 @@ pub fn watch(cx: &Ctx) -> R {
         .within(10.0)?
         .has("--watch")?;
 
-    // A program no other program calls. Editing a tail-call callee
-    // (`hello_world`) changes its id, the build then rewrites the id embedded
-    // in the caller's source, and that write is one more change to react to.
-    let guest = p.path("methods/guest/src/bin/hello_world_with_move_function.rs");
+    // A tail-call callee: nothing may rewrite source after an edit to it,
+    // so it must still give exactly one re-run (the scenario's notes).
+    let guest = p.path("methods/guest/src/bin/hello_world.rs");
     let _guest_restore = Restore::of(&guest);
     let mut watcher = cx
         .lgs(&p.root, &["run", "--watch", "--no-post-deploy"])
@@ -329,12 +367,7 @@ pub fn single_program(cx: &Ctx) -> R {
             let _ = fs::remove_file(single.path("methods/guest/src/bin").join(f));
         }
     }
-    // The other clients import the removed programs' ELF constants.
-    for f in crate::scenarios::ls(&single.path("src/bin")) {
-        if f != "run_hello_world.rs" && f != "run_hello_world_private.rs" {
-            let _ = fs::remove_file(single.path("src/bin").join(f));
-        }
-    }
+    // The runners take binary paths, so they all still build.
     let out = run(
         cx,
         &single,
@@ -360,8 +393,8 @@ pub fn single_program(cx: &Ctx) -> R {
         .unwrap_or("");
     let bin = line.split(" bin=").nth(1).unwrap_or("");
     check!(
-        pid.len() == 64 && pid.chars().all(|c| c.is_ascii_hexdigit()),
-        "SCAFFOLD_PROGRAM_ID is not a 64-hex image id: {line:?}"
+        !pid.is_empty() && pid != "unset" && pid.chars().all(|c| c.is_ascii_alphanumeric()),
+        "SCAFFOLD_PROGRAM_ID is not a base58 address: {line:?}"
     );
     check!(
         bin.starts_with('/')
@@ -369,15 +402,13 @@ pub fn single_program(cx: &Ctx) -> R {
             && std::path::Path::new(bin).is_file(),
         "SCAFFOLD_GUEST_BIN is not an absolute path to an existing hello_world.bin: {line:?}"
     );
-    let v = cx
-        .lgs(&single.root, &["deploy", "hello_world", "--json"])
-        .timeout(600)
-        .run()
-        .json()?;
+    let recorded = deployments(&single)?
+        .get("hello_world")
+        .cloned()
+        .unwrap_or_default();
     check!(
-        v["deploys"][0]["program_id"] == pid,
-        "the hook saw program id {pid} but deploy reports {}",
-        v["deploys"][0]["program_id"]
+        recorded == pid,
+        "the hook saw program id {pid} but deployments.json records {recorded}"
     );
     // The copy's build tree is large and nothing else needs it.
     cx.localnet_down();

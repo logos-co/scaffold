@@ -215,6 +215,18 @@ impl<'a> Cmd<'a> {
             c.env(k, v);
         }
         c.process_group(0);
+        // A user's shell has SIGHUP at its default. When the suite itself was
+        // started under `nohup` (or by a supervisor that ignores SIGHUP), the
+        // ignored disposition would be inherited by every child, and
+        // LOCALNET-004's hangup would prove nothing.
+        // SAFETY: signal(2) is async-signal-safe; nothing else runs in the
+        // child between fork and exec.
+        unsafe {
+            c.pre_exec(|| {
+                libc::signal(libc::SIGHUP, libc::SIG_DFL);
+                Ok(())
+            });
+        }
         if self.stdin_null {
             c.stdin(Stdio::null());
         }
@@ -506,6 +518,9 @@ pub struct Caps {
     pub blackhole: bool,
 }
 
+/// The default `[localnet].port` every generated project uses.
+pub const LOCALNET_PORT: u16 = 3040;
+
 /// An address that never answers, when [`Caps::blackhole`] holds.
 pub const BLACKHOLE: &str = "10.255.255.1";
 
@@ -546,7 +561,7 @@ impl Project {
     }
 }
 
-type Memo = RefCell<HashMap<String, Result<Out, String>>>;
+type Memo = RefCell<HashMap<String, Result<Out, Stop>>>;
 
 /// Everything a scenario needs: paths, the binary under test, host
 /// capabilities, the scenario log and the shared fixtures.
@@ -779,28 +794,37 @@ impl Ctx {
     /// Run `f` once per suite run under `key` and remember its result.
     ///
     /// The scenario that is *about* this step passes `owner = true` and gets
-    /// the step's own verdict. Everyone else gets `Blocked` when it failed:
-    /// their own subject was never reached.
+    /// the step's own verdict. Everyone else gets `Blocked` when it failed or
+    /// was blocked (their own subject was never reached) and `Skip` when the
+    /// host cannot run it: a later caller gets the same kind of verdict as
+    /// the first one.
     pub fn once(&self, key: &str, owner: bool, f: impl FnOnce() -> R<Out>) -> R<Out> {
         let cached = self.memo.borrow().get(key).cloned();
-        if let Some(prev) = cached {
-            return match prev {
-                Ok(out) => Ok(out),
-                Err(msg) => blocked!("prerequisite `{key}` failed earlier: {msg}"),
-            };
-        }
-        self.log(&format!("--- fixture `{key}`"));
-        let result = f();
-        let stored = match &result {
-            Ok(out) => Ok(out.clone()),
-            Err(Stop::Fail(m)) | Err(Stop::Blocked(m)) | Err(Stop::Skip(m)) => {
-                Err(tail(m, 600).to_string())
+        let result = match cached {
+            Some(prev) => prev,
+            None => {
+                self.log(&format!("--- fixture `{key}`"));
+                let result = f();
+                let stored = result.clone().map_err(|stop| match stop {
+                    Stop::Fail(m) => Stop::Fail(tail(&m, 600).to_string()),
+                    Stop::Blocked(m) => Stop::Blocked(tail(&m, 600).to_string()),
+                    Stop::Skip(m) => Stop::Skip(tail(&m, 600).to_string()),
+                });
+                self.memo.borrow_mut().insert(key.to_string(), stored);
+                if owner {
+                    // The owner's verdict is the step's own, unprefixed.
+                    return result;
+                }
+                result
             }
         };
-        self.memo.borrow_mut().insert(key.to_string(), stored);
         match result {
-            Err(Stop::Fail(m)) if !owner => blocked!("prerequisite `{key}` failed: {m}"),
-            other => other,
+            Ok(out) => Ok(out),
+            Err(Stop::Skip(m)) => skip!("prerequisite `{key}` cannot run on this host: {m}"),
+            Err(Stop::Fail(m)) if owner => Err(Stop::Fail(m)),
+            Err(Stop::Fail(m)) | Err(Stop::Blocked(m)) => {
+                blocked!("prerequisite `{key}` failed: {m}")
+            }
         }
     }
 
@@ -829,8 +853,8 @@ impl Ctx {
             .and_then(|v| v["ready"].as_bool())
             .unwrap_or(false);
         if !ready {
-            if !port_free(3040) {
-                blocked!("port 3040 is held by a process this suite did not start");
+            if !port_free(LOCALNET_PORT) {
+                blocked!("port {LOCALNET_PORT} is held by a process this suite did not start");
             }
             let start = self.lgs(&p.root, &["localnet", "start"]).timeout(180).run();
             if start.code != Some(0) {

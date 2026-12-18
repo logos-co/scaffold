@@ -1,154 +1,217 @@
 //! `.dogfooding/features/example-runners.md`
+//!
+//! The template ships LEZ's own `examples/program_deployment` clients. Each
+//! one deploys the program it needs from the binary it is given, paid by the
+//! project default, then sends it a transaction.
+
+use std::path::PathBuf;
 
 use crate::fixtures::{self, BUILD_TIMEOUT};
 use crate::harness::{check, Ctx, Out, Project, R};
+use crate::scenarios::build::guest_bins;
+use crate::scenarios::stack;
 use crate::scenarios::wallet::new_account;
 
-/// `cargo run --bin <bin> -- <args…>` in the project, with the project wallet
-/// home under both names (a v0.2.x wallet given only one silently uses
-/// `~/.lee/wallet`).
+/// The directory holding the guest binaries of the last (local) build.
+fn bin_dir(p: &Project) -> R<PathBuf> {
+    let bins = guest_bins(&p.path("target/riscv-guest"), "/release/");
+    match bins
+        .iter()
+        .find(|b| b.ends_with("hello_world.bin"))
+        .and_then(|b| b.parent())
+    {
+        Some(dir) => Ok(dir.to_path_buf()),
+        None => crate::harness::blocked!("no release hello_world.bin under target/riscv-guest"),
+    }
+}
+
+/// `cargo run --bin <bin> -- <args…>` in the project, with the environment
+/// the scenarios' common block exports.
 fn runner(cx: &Ctx, p: &Project, bin: &str, args: &[&str]) -> Out {
-    let wallet = p.path(".scaffold/wallet");
     let mut argv = vec!["run", "--quiet", "--bin", bin, "--"];
     argv.extend_from_slice(args);
     cx.cmd(&p.root, "cargo", &argv)
-        .env("NSSA_WALLET_HOME_DIR", wallet.clone())
-        .env("LEE_WALLET_HOME_DIR", wallet)
+        .env("LEE_WALLET_HOME_DIR", p.path(".scaffold/wallet"))
         .env("RISC0_DEV_MODE", "1")
         .timeout(BUILD_TIMEOUT)
         .run()
 }
 
-fn account(cx: &Ctx, p: &Project, full_id: &str) -> Out {
-    cx.lgs(
-        &p.root,
-        &[
-            "-q",
-            "wallet",
-            "--",
-            "account",
-            "get",
-            "--account-id",
-            full_id,
-        ],
-    )
-    .run()
-}
-
-/// The account's `data` decoded as text, once it has any.
-fn data(out: &Out) -> Option<String> {
-    let hex = out.stdout.split("\"data\":\"").nth(1)?.split('"').next()?;
-    if hex.is_empty() {
-        return None;
-    }
-    let bytes: Option<Vec<u8>> = (0..hex.len())
-        .step_by(2)
-        .map(|i| {
-            hex.get(i..i + 2)
-                .and_then(|b| u8::from_str_radix(b, 16).ok())
+/// The `program_id`s of `Deployed Program with {"program_id":"…"}` lines.
+fn deployed_ids(out: &Out) -> Vec<String> {
+    out.lines_with("Deployed Program with")
+        .iter()
+        .filter_map(|l| {
+            let json = &l[l.find('{')?..];
+            let v: serde_json::Value = serde_json::from_str(json.trim()).ok()?;
+            Some(v["program_id"].as_str()?.to_string())
         })
-        .collect();
-    Some(String::from_utf8_lossy(&bytes?).into_owned())
+        .collect()
 }
 
-/// Poll until the account's data is `expected`. Reads lag block production.
-fn expect_data(cx: &Ctx, p: &Project, full_id: &str, expected: &str, sync_private: bool) -> R<Out> {
+/// A runner that exited 0 after deploying and landing its transaction.
+fn landed(out: &Out, what: &str) -> R<Vec<String>> {
+    out.ok()?.has("Transaction is included in block")?;
+    let ids = deployed_ids(out);
+    check!(
+        !ids.is_empty(),
+        "{what} printed no `Deployed Program with {{\"program_id\":…}}` line:\n{}",
+        out.all()
+    );
+    Ok(ids)
+}
+
+/// `(program, record hex)` pairs of `wallet account get --scope all`: a
+/// `Record of program <address>` line followed by the record as hex.
+fn records(out: &Out) -> Vec<(String, String)> {
+    let lines: Vec<&str> = out.stdout.lines().map(str::trim).collect();
+    lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| {
+            let program = l.strip_prefix("Record of program ")?;
+            let hex = lines.get(i + 1)?.trim_start_matches("0x");
+            Some((program.trim_end_matches(':').to_string(), hex.to_string()))
+        })
+        .collect()
+}
+
+fn hex(text: &str) -> String {
+    text.bytes().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Read `full_id` until it holds `text` from `program` (any program when
+/// `None`). A write lands with a following block, so a read straight after
+/// the runner can still show the account uninitialized.
+fn expect_record(
+    cx: &Ctx,
+    p: &Project,
+    full_id: &str,
+    program: Option<&str>,
+    text: &str,
+    sync_private: bool,
+) -> R {
+    let want = hex(text);
     let mut last = Out::default();
-    let seen = cx.poll(180, 5000, || {
+    let seen = cx.poll(90, 3000, || {
         if sync_private {
             cx.lgs(&p.root, &["-q", "wallet", "--", "account", "sync-private"])
                 .timeout(120)
                 .run();
         }
-        last = account(cx, p, full_id);
-        (data(&last).as_deref() == Some(expected)).then_some(())
+        last = cx
+            .lgs(
+                &p.root,
+                &[
+                    "-q",
+                    "wallet",
+                    "--",
+                    "account",
+                    "get",
+                    "--account-id",
+                    full_id,
+                    "--scope",
+                    "all",
+                ],
+            )
+            .run();
+        records(&last)
+            .iter()
+            .any(|(prog, h)| *h == want && program.is_none_or(|want_prog| prog == want_prog))
+            .then_some(())
     });
     check!(
         seen.is_some(),
-        "{full_id} never held {expected:?} (a runner can exit 0 while execution is rejected; see the sequencer log). Last read:\n{}",
-        last.stdout
+        "{full_id} never held a record {want} ({text:?}) of program {}. Last read:\n{}",
+        program.unwrap_or("<any>"),
+        last.all()
     );
-    Ok(last)
+    Ok(())
 }
 
-fn owner_set(out: &Out) -> bool {
-    out.stdout
-        .split("\"program_owner\":")
-        .nth(1)
-        .is_some_and(|rest| !rest.trim_start().starts_with("null"))
+fn payer(p: &Project) -> R<String> {
+    match p.default_address() {
+        Some(a) => Ok(a),
+        None => crate::harness::blocked!("the project has no default account to pay with"),
+    }
 }
 
-/// RUNNER-001 — Public runners write their data on chain
+/// Built, localnet up and the default account funded: what every runner needs.
+fn ready(cx: &Ctx) -> R<(Project, PathBuf, String)> {
+    let (p, _) = fixtures::main_built(cx, false)?;
+    fixtures::main_topped_up(cx, false)?;
+    let dir = bin_dir(&p)?;
+    let payer = payer(&p)?;
+    Ok((p, dir, payer))
+}
+
+fn bin(dir: &std::path::Path, name: &str) -> String {
+    dir.join(format!("{name}.bin"))
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// RUNNER-001 — Public runners deploy their program and write their data on chain
 pub fn public_runners(cx: &Ctx) -> R {
-    let (p, _) = fixtures::main_deployed(cx, false)?;
+    let (p, dir, payer) = ready(cx)?;
     let a = new_account(cx, &p, "public")?;
     let b = new_account(cx, &p, "public")?;
-    let hello = runner(cx, &p, "run_hello_world", &[&a]);
-    hello
-        .ok()?
-        .has("submitted transaction: tx_hash=")?
-        .has("verification hint:")?
-        .has("account get")?;
+    let hello = runner(
+        cx,
+        &p,
+        "run_hello_world",
+        &[&bin(&dir, "hello_world"), &a, &payer],
+    );
+    let hello_ids = landed(&hello, "run_hello_world")?;
     let moved = runner(
         cx,
         &p,
         "run_hello_world_with_move_function",
-        &["write-public", &b, "dogfood-test-message"],
+        &[
+            &bin(&dir, "hello_world_with_move_function"),
+            &payer,
+            "write-public",
+            &b,
+            "dogfood-test-message",
+        ],
     );
-    moved
-        .ok()?
-        .has("submitted transaction: tx_hash=")?
-        .has("verification hint:")?;
-    let read = expect_data(cx, &p, &format!("Public/{a}"), "Hola mundo!", false)?;
+    let moved_ids = landed(&moved, "run_hello_world_with_move_function")?;
     check!(
-        owner_set(&read),
-        "account A has no program_owner after the write"
+        hello_ids[0] != moved_ids[0],
+        "two runners reported the same program_id {}",
+        hello_ids[0]
     );
-    expect_data(
+    expect_record(
+        cx,
+        &p,
+        &format!("Public/{a}"),
+        Some(&hello_ids[0]),
+        "Hola mundo!",
+        false,
+    )?;
+    expect_record(
         cx,
         &p,
         &format!("Public/{b}"),
+        Some(&moved_ids[0]),
         "dogfood-test-message",
         false,
     )?;
-    Ok(())
-}
-
-/// RUNNER-003 — Bad runner input fails with a clear error
-pub fn bad_input(cx: &Ctx) -> R {
-    let (p, _) = fixtures::main_deployed(cx, false)?;
-    let bad = runner(cx, &p, "run_hello_world", &["not-base58!"]);
-    bad.fails()?
-        .has("invalid account_id")?
-        .lacks("panicked at")?
-        .lacks("unwrap()")?;
-    let a = new_account(cx, &p, "public")?;
-    cx.localnet_down();
-    cx.lgs(&p.root, &["localnet", "stop"]).run();
-    let down = runner(cx, &p, "run_hello_world", &[&a]);
-    let restart = cx.localnet_up(&p);
-    down.fails()?.lacks("panicked at")?;
-    check!(
-        down.all().contains("Connection refused") || down.all().to_lowercase().contains("connect"),
-        "with localnet down the runner should report a connection error: {}",
-        down.all()
+    let c = new_account(cx, &p, "public")?;
+    let auth = runner(
+        cx,
+        &p,
+        "run_hello_world_with_authorization",
+        &[&bin(&dir, "hello_world_with_authorization"), &c, &payer],
     );
-    restart
+    landed(&auth, "run_hello_world_with_authorization")?;
+    Ok(())
 }
 
 /// RUNNER-004 — A private runner's write is visible after sync-private
 pub fn private_runner(cx: &Ctx) -> R {
-    let (p, _) = fixtures::main_deployed(cx, false)?;
-    // The host risc0-zkvm must be the provisioned r0vm's version: the
-    // template pins it exactly, and the lockfile must follow.
-    let pinned = p
-        .read("Cargo.toml")
-        .lines()
-        .find(|l| l.trim_start().starts_with("risc0-zkvm"))
-        .and_then(|l| l.split("\"=").nth(1))
-        .and_then(|rest| rest.split('"').next())
-        .unwrap_or_default()
-        .to_string();
+    let (p, dir, payer) = ready(cx)?;
+    // Step 1: the host risc0-zkvm is the provisioned r0vm's version.
     let lock = p.read("Cargo.lock");
     let locked = lock
         .split("name = \"risc0-zkvm\"\n")
@@ -157,68 +220,82 @@ pub fn private_runner(cx: &Ctx) -> R {
         .unwrap_or_default()
         .to_string();
     check!(
-        !pinned.is_empty() && locked == format!("version = \"{pinned}\""),
-        "Cargo.lock resolves risc0-zkvm to {locked:?} but the template pins ={pinned}"
+        locked == format!("version = \"{}\"", stack::RISC0),
+        "Cargo.lock resolves risc0-zkvm to {locked:?}, not the provisioned r0vm's {}",
+        stack::RISC0
     );
+    // Step 2: fund the private account; topup sets RISC0_DEV_MODE itself.
     let id = new_account(cx, &p, "private")?;
-    let out = runner(cx, &p, "run_hello_world_private", &[&id]);
-    out.ok()?
-        .has("tx_hash=")?
-        .has("account sync-private")?
-        .has(&format!("Private/{id}"))?;
-    let read = expect_data(cx, &p, &format!("Private/{id}"), "Hola mundo!", true)?;
-    check!(
-        owner_set(&read),
-        "the private account has no program_owner after the write"
-    );
-    Ok(())
-}
-
-/// RUNNER-005 — Tail-call runner lands its greeting with build-synced callee ids
-pub fn tail_call(cx: &Ctx) -> R {
-    let (p, first_build) = fixtures::main_built(cx, false)?;
-    fixtures::main_deployed(cx, false)?;
-    // The callee ids embedded in the tail-call programs match the build: an
-    // unchanged rebuild rewrites nothing.
-    let rebuild = cx.lgs(&p.root, &["build"]).timeout(BUILD_TIMEOUT).run();
-    rebuild.ok()?.lacks("program id")?;
-    for (file, constant) in [
-        ("simple_tail_call.rs", "HELLO_WORLD_PROGRAM_ID_HEX"),
-        (
-            "tail_call_with_pda.rs",
-            "HELLO_WORLD_WITH_AUTHORIZATION_PROGRAM_ID_HEX",
-        ),
-    ] {
-        check!(
-            p.read(&format!("methods/guest/src/bin/{file}"))
-                .contains(constant),
-            "{file} no longer embeds {constant}"
-        );
-    }
-    if !first_build.all().contains("Updated ") {
-        cx.note("the first build did not need to rewrite the callee ids (already in sync)");
-    }
-    let log = p.path(".scaffold/logs/sequencer.log");
-    let rejections = |text: &str| {
-        text.matches("Unknown program").count() + text.matches("ClaimedUnauthorizedAccount").count()
-    };
-    let before = rejections(&std::fs::read_to_string(&log).unwrap_or_default());
-    let id = new_account(cx, &p, "public")?;
-    runner(cx, &p, "run_hello_world_through_tail_call", &[&id])
-        .ok()?
-        .has("tx_hash=")?;
-    expect_data(
+    cx.lgs(
+        &p.root,
+        &["wallet", "topup", "--address", &format!("Private/{id}")],
+    )
+    .env_remove("RISC0_DEV_MODE")
+    .timeout(900)
+    .run()
+    .ok()?
+    .has("Tx:")?;
+    // Step 3.
+    let out = runner(
         cx,
         &p,
-        &format!("Public/{id}"),
+        "run_hello_world_private",
+        &[&bin(&dir, "hello_world"), &id, &payer],
+    );
+    out.ok()?;
+    let ids = deployed_ids(&out);
+    check!(
+        !ids.is_empty(),
+        "run_hello_world_private printed no program_id:\n{}",
+        out.all()
+    );
+    // Step 4.
+    expect_record(
+        cx,
+        &p,
+        &format!("Private/{id}"),
+        Some(&ids[0]),
+        "Hola mundo!",
+        true,
+    )
+}
+
+/// RUNNER-005 — Tail-call and PDA runners land their writes through a second program
+pub fn tail_call(cx: &Ctx) -> R {
+    let (p, dir, payer) = ready(cx)?;
+    let t = new_account(cx, &p, "public")?;
+    let out = runner(
+        cx,
+        &p,
+        "run_hello_world_through_tail_call",
+        &[
+            &bin(&dir, "simple_tail_call"),
+            &bin(&dir, "hello_world"),
+            &t,
+            &payer,
+        ],
+    );
+    out.ok()?;
+    expect_record(
+        cx,
+        &p,
+        &format!("Public/{t}"),
+        None,
         "Hello from tail call",
         false,
     )?;
-    let after = rejections(&std::fs::read_to_string(&log).unwrap_or_default());
-    check!(
-        after == before,
-        "the sequencer logged {} `Unknown program`/`ClaimedUnauthorizedAccount` rejection(s) for the tail call",
-        after - before
+    let pda = runner(
+        cx,
+        &p,
+        "run_hello_world_with_authorization_through_tail_call_with_pda",
+        &[
+            &bin(&dir, "tail_call_with_pda"),
+            &bin(&dir, "hello_world_with_authorization"),
+            &payer,
+        ],
     );
+    pda.ok()?
+        .has("The program derived account id is:")?
+        .has("Transaction is included in block")?;
     Ok(())
 }

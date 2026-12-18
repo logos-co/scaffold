@@ -3,8 +3,8 @@
 use std::fs;
 
 use crate::fixtures;
-use crate::harness::{check, tail, Ctx, Project, Restore, Stop, R};
-use crate::scenarios::{files_under, ls, toml_section, toml_value};
+use crate::harness::{check, tail, Ctx, Project, Restore, R};
+use crate::scenarios::{files_under, ls, stack, toml_section, toml_value};
 
 /// An LEZ commit older than the default pin (the v0.2.3 release line).
 const OLDER_LEZ_PIN: &str = "43b66b15928ddd30a1ed71a176139c98ac6c2ca6";
@@ -22,8 +22,9 @@ pub fn default_project(cx: &Ctx) -> R {
         "[repos.spel]",
         "[repos.basecamp]",
         "[repos.lgpm]",
-        "[circuits]",
         "[wallet]",
+        "[framework]",
+        "[localnet]",
     ] {
         check!(
             toml.lines().any(|l| l.trim() == header),
@@ -31,12 +32,26 @@ pub fn default_project(cx: &Ctx) -> R {
         );
     }
     check!(
-        toml_value(&toml_section(&toml, "[scaffold]"), "version").as_deref() == Some("0.2.0"),
-        "scaffold.toml is not schema 0.2.0"
+        !toml.lines().any(|l| l.trim() == "[circuits]"),
+        "scaffold.toml still has a [circuits] table"
     );
-    for repo in ["[repos.lez]", "[repos.spel]"] {
+    check!(
+        toml_value(&toml_section(&toml, "[scaffold]"), "version").as_deref() == Some("0.3.0"),
+        "scaffold.toml is not schema 0.3.0"
+    );
+    check!(
+        toml_value(&toml_section(&toml, "[framework]"), "kind").as_deref() == Some("default"),
+        "[framework] kind is not \"default\""
+    );
+    for (repo, sha) in [
+        ("[repos.lez]", stack::LEZ_SHA),
+        ("[repos.spel]", stack::SPEL_SHA),
+    ] {
         let section = toml_section(&toml, repo);
-        check!(toml_value(&section, "pin").is_some(), "{repo} has no pin");
+        check!(
+            toml_value(&section, "pin").as_deref() == Some(sha),
+            "{repo} is not pinned to the release stack's {sha}: {section}"
+        );
         check!(
             toml_value(&section, "path").is_none(),
             "{repo} has a `path` in a non-vendored project"
@@ -50,27 +65,46 @@ pub fn default_project(cx: &Ctx) -> R {
         !toml.lines().any(|l| l.trim_start().starts_with("binary")),
         "scaffold.toml has a wallet `binary` field"
     );
-    let runners = ls(&p.path("src/bin"));
+
+    // Step 3: LEZ's seven runners, LEZ deps at the pin, exact risc0, LEZ's toolchain.
+    let runners: Vec<String> = ls(&p.path("src/bin"))
+        .into_iter()
+        .filter(|f| f.starts_with("run_hello_world") && f.ends_with(".rs"))
+        .collect();
     check!(
-        runners.iter().any(|f| f == "run_hello_world.rs")
-            && runners
-                .iter()
-                .filter(|f| f.starts_with("run_hello_world"))
-                .count()
-                > 1,
-        "src/bin has no run_hello_world*.rs runners: {runners:?}"
+        runners.len() == 7,
+        "src/bin should hold LEZ's seven run_hello_world*.rs runners: {runners:?}"
     );
     let cargo = p.read("Cargo.toml");
-    for dep in ["risc0-zkvm", "risc0-build"] {
-        let line = cargo
-            .lines()
-            .find(|l| l.trim_start().starts_with(dep))
-            .unwrap_or("");
-        check!(
-            line.contains("\"="),
-            "Cargo.toml does not pin {dep} with an exact `=` requirement: {line:?}"
-        );
-    }
+    let lez_deps: Vec<&str> = cargo
+        .lines()
+        .filter(|l| l.contains("logos-execution-zone"))
+        .collect();
+    check!(
+        !lez_deps.is_empty() && lez_deps.iter().all(|l| l.contains(stack::LEZ_SHA)),
+        "every LEZ git dependency must carry rev {}: {lez_deps:?}",
+        stack::LEZ_SHA
+    );
+    let zkvm = cargo
+        .lines()
+        .find(|l| l.trim_start().starts_with("risc0-zkvm"))
+        .unwrap_or("");
+    check!(
+        zkvm.contains(&format!("\"={}\"", stack::RISC0)),
+        "Cargo.toml does not pin risc0-zkvm to ={}: {zkvm:?}",
+        stack::RISC0
+    );
+    let toolchain = p.read("rust-toolchain.toml");
+    check!(
+        toolchain.contains(&format!("channel = \"{}\"", stack::TOOLCHAIN)),
+        "rust-toolchain.toml is not channel {}: {toolchain}",
+        stack::TOOLCHAIN
+    );
+    let config = p.read(".cargo/config.toml");
+    check!(
+        config.contains("HOST_CC") && config.contains("HOST_CXX"),
+        ".cargo/config.toml does not set HOST_CC/HOST_CXX: {config}"
+    );
     Ok(())
 }
 
@@ -87,8 +121,8 @@ pub fn templates_and_alias(cx: &Ctx) -> R {
         .timeout(900)
         .run()
         .ok()?;
-    let a = files_under(&by_new.root, &[".scaffold"]);
-    let b = files_under(&by_create.root, &[".scaffold"]);
+    let a = files_under(&by_new.root, &[".scaffold", "target"]);
+    let b = files_under(&by_create.root, &[".scaffold", "target"]);
     check!(
         a == b && !a.is_empty(),
         "`create` and `new` produced different file sets: only new {:?}, only create {:?}",
@@ -96,47 +130,22 @@ pub fn templates_and_alias(cx: &Ctx) -> R {
         b.difference(&a).collect::<Vec<_>>()
     );
 
-    // Step 2: an unknown template is an error, not a silent default.
-    let bad = cx
-        .lgs(
-            &cx.work,
-            &["new", "tmpl-invalid", "--template", "nonexistent-template"],
-        )
-        .run();
-    bad.fails()?
-        .has("`default`")?
-        .has("`spel`")?
-        .has("lez-framework")?;
-    check!(
-        !cx.work.join("tmpl-invalid").exists(),
-        "a rejected template still created a directory"
-    );
-
-    // Step 3: the deprecated alias still makes a spel project. It needs the
-    // spel CLI, which SPEL-001 reports on.
-    match fixtures::spel_created(cx, false) {
-        Ok(_) => {
-            let _ = fs::remove_dir_all(cx.work.join("tmpl-alias"));
-            let alias = cx
-                .lgs(
-                    &cx.work,
-                    &["new", "tmpl-alias", "--template", "lez-framework"],
-                )
-                .timeout(900)
-                .run();
-            alias.ok()?.has("deprecated")?.has("--template spel")?;
-            check!(
-                cx.work.join("tmpl-alias/spel.toml").is_file(),
-                "`--template lez-framework` did not produce a spel project"
-            );
-        }
-        Err(Stop::Blocked(m)) | Err(Stop::Skip(m)) | Err(Stop::Fail(m)) => {
-            cx.note(format!(
-                "step 3 (lez-framework alias) not run: the spel CLI is unavailable ({})",
-                tail(m.lines().next().unwrap_or(""), 120)
-            ));
-        }
+    // Steps 2 and 3: an unknown template, the retired `lez-framework`
+    // included, is an error, not a silent default, and creates nothing.
+    for (dir, template) in [
+        ("tmpl-invalid", "nonexistent-template"),
+        ("tmpl-lez-alias", "lez-framework"),
+    ] {
+        let bad = cx
+            .lgs(&cx.work, &["new", dir, "--template", template])
+            .run();
+        bad.fails()?.has("`default`")?.has("`spel`")?;
+        check!(
+            !cx.work.join(dir).exists(),
+            "`--template {template}` was rejected but still created {dir}/"
+        );
     }
+    cx.discard(&["tmpl-new", "tmpl-create"]);
     Ok(())
 }
 
@@ -163,10 +172,9 @@ pub fn vendor_deps(cx: &Ctx) -> R {
         "vendored LEZ HEAD {head} is not the recorded pin"
     );
 
-    if fixtures::spel_created(cx, false).is_err() {
-        cx.note("step 2 (vendored spel project) not run: the spel CLI is unavailable");
-        return Ok(());
-    }
+    // Step 2 reuses the spel CLI SPEL-001 builds. If that failed, this step
+    // never ran: blocked, not passed.
+    fixtures::spel_created(cx, false)?;
     let sp = Project {
         root: cx.work.join("vendor-spel"),
     };
@@ -342,8 +350,8 @@ pub fn init_adopts(cx: &Ctx) -> R {
     }
     let toml = fs::read_to_string(dir.join("scaffold.toml")).unwrap_or_default();
     check!(
-        toml_value(&toml_section(&toml, "[scaffold]"), "version").as_deref() == Some("0.2.0"),
-        "`init` did not write a schema-0.2.0 scaffold.toml"
+        toml_value(&toml_section(&toml, "[scaffold]"), "version").as_deref() == Some("0.3.0"),
+        "`init` did not write a schema-0.3.0 scaffold.toml"
     );
     let ignore = fs::read_to_string(dir.join(".gitignore")).unwrap_or_default();
     check!(
@@ -356,78 +364,113 @@ pub fn init_adopts(cx: &Ctx) -> R {
 /// CREATE-008 — Migrate an old scaffold.toml with init
 pub fn init_migrates(cx: &Ctx) -> R {
     let (main, _) = fixtures::main_created(cx, false)?;
+    // Step 1, the fallback the scenario allows without scaffold 0.5.x: a copy
+    // of a current project taken back to schema 0.2.0 (older LEZ pin, a
+    // `[circuits]` table, older LEZ revs in Cargo.toml), plus a comment.
     let dir = cx.empty_dir("migrate");
     let toml_path = dir.join("scaffold.toml");
-    // Step 1: an old-schema file with a legacy url, a comment and the old
-    // basecamp tables.
+    for f in ["Cargo.toml", "rust-toolchain.toml"] {
+        fs::copy(main.path(f), dir.join(f)).expect("copy project file");
+    }
     let old = main
         .toml()
-        .replacen("version = \"0.2.0\"", "version = \"0.1.0\"", 1)
+        .replacen("version = \"0.3.0\"", "version = \"0.2.0\"", 1)
+        .replace(stack::LEZ_SHA, OLDER_LEZ_PIN)
         .replacen(
             "[repos.lez]\n",
-            "# e2e: this comment must survive\n[repos.lez]\nurl = \"https://example\"\n",
+            "# e2e: this comment must survive\n[repos.lez]\n",
             1,
         )
-        + "\n[basecamp]\npin = \"abc123\"\nsource = \"https://github.com/logos-co/logos-basecamp.git\"\nlgpm_flake = \"github:logos-co/logos-package-manager\"\n\n[basecamp.modules.my_mod]\nflake = \"path:./mod\"\nrole = \"project\"\n";
+        + "\n[circuits]\nversion = \"0.3.1\"\n";
     check!(
-        old.contains("0.1.0") && old.contains("url ="),
-        "could not build the old-schema fixture"
+        old.contains("\"0.2.0\"") && old.contains(OLDER_LEZ_PIN),
+        "could not build the schema-0.2.0 fixture"
     );
     fs::write(&toml_path, &old).expect("write old scaffold.toml");
-    let _restore = Restore::of(&toml_path);
+    let cargo = fs::read_to_string(dir.join("Cargo.toml"))
+        .unwrap_or_default()
+        .replace(stack::LEZ_SHA, OLDER_LEZ_PIN);
+    fs::write(dir.join("Cargo.toml"), cargo).expect("write old Cargo.toml");
 
-    // Step 2: everything but `init` refuses, in one line, without JSON.
+    // Step 2: everything but `init` refuses, in one line naming the schema
+    // and the target stack, without JSON.
     let doctor = cx.lgs(&dir, &["doctor", "--json"]).run();
-    doctor.fails()?.has("logos-scaffold init")?;
+    doctor
+        .fails()?
+        .has("schema \"0.2.0\"")?
+        .has("Run `logos-scaffold init`")?
+        .has(stack::LEZ_TAG)?
+        .has(stack::SPEL_TAG)?;
     check!(
         !doctor.stdout.trim_start().starts_with('{'),
         "doctor printed JSON for an old-schema project"
     );
 
-    // Step 3: dry run writes nothing; init migrates in place.
-    cx.lgs(&dir, &["init", "--dry-run"]).run().ok()?;
+    // Step 3: the dry run writes nothing, lists the changes and already warns
+    // that the code is not migrated; then `init` migrates in place.
+    let dry = cx.lgs(&dir, &["init", "--dry-run"]).run();
+    dry.ok()?.has("  - ")?;
     check!(
-        fs::read_to_string(&toml_path).unwrap_or_default() == old,
-        "`init --dry-run` changed scaffold.toml"
+        !dir.join("scaffold.toml.bak").exists()
+            && fs::read_to_string(&toml_path).unwrap_or_default() == old,
+        "`init --dry-run` wrote something"
+    );
+    check!(
+        dry.lines_with("  ! ")
+            .iter()
+            .any(|l| l.contains(OLDER_LEZ_PIN)),
+        "the dry run has no `!` line naming the old LEZ revision in Cargo.toml:\n{}",
+        dry.all()
     );
     let init = cx.lgs(&dir, &["init"]).run();
-    init.ok()?;
+    init.ok()?.has("  - ")?;
+    check!(
+        init.lines_with("  ! ")
+            .iter()
+            .any(|l| l.contains(OLDER_LEZ_PIN)),
+        "`init` printed no `!` line naming the old LEZ revision in Cargo.toml:\n{}",
+        init.all()
+    );
     let new = fs::read_to_string(&toml_path).unwrap_or_default();
     check!(
         dir.join("scaffold.toml.bak").is_file(),
         "`init` wrote no scaffold.toml.bak"
     );
     check!(
-        toml_value(&toml_section(&new, "[scaffold]"), "version").as_deref() == Some("0.2.0"),
-        "version was not bumped to 0.2.0"
+        toml_value(&toml_section(&new, "[scaffold]"), "version").as_deref() == Some("0.3.0"),
+        "version was not bumped to 0.3.0"
     );
+    for (repo, sha) in [
+        ("[repos.lez]", stack::LEZ_SHA),
+        ("[repos.spel]", stack::SPEL_SHA),
+    ] {
+        check!(
+            toml_value(&toml_section(&new, repo), "pin").as_deref() == Some(sha),
+            "{repo} was not re-pinned to {sha}"
+        );
+    }
     check!(
-        !new.contains("url ="),
-        "the legacy `url` survived the migration"
+        !new.lines().any(|l| l.trim() == "[circuits]"),
+        "[circuits] survived the migration"
     );
     check!(
         new.contains("# e2e: this comment must survive"),
         "the comment was lost"
     );
+    let doctor = cx.lgs(&dir, &["doctor", "--json"]).timeout(300).run();
+    let v = doctor.json()?;
+    let row = v["checks"]
+        .as_array()
+        .and_then(|c| {
+            c.iter()
+                .find(|r| r["name"] == "project code targets the LEZ pin")
+        })
+        .cloned()
+        .unwrap_or_default();
     check!(
-        toml_value(&toml_section(&new, "[repos.basecamp]"), "pin").as_deref() == Some("abc123"),
-        "[repos.basecamp].pin was not taken from the old [basecamp] table"
+        row["status"] == "warn",
+        "doctor's `project code targets the LEZ pin` row is not WARN after a migration: {row}"
     );
-    check!(
-        toml_value(&toml_section(&new, "[repos.lgpm]"), "pin").is_some(),
-        "[repos.lgpm] has no pin"
-    );
-    check!(
-        new.contains("[modules.my_mod]"),
-        "[basecamp.modules.my_mod] was not moved to [modules.my_mod]"
-    );
-    check!(
-        !new.lines()
-            .any(|l| l.trim() == "[basecamp]" || l.starts_with("[basecamp.modules")),
-        "old [basecamp] tables are still there"
-    );
-    // The old lgpm_flake had no /<rev>, so the default pin is kept with a warning.
-    init.has("!")?;
 
     // Step 4: a second init changes nothing.
     cx.lgs(&dir, &["init"]).run().ok()?;
@@ -435,5 +478,22 @@ pub fn init_migrates(cx: &Ctx) -> R {
         fs::read_to_string(&toml_path).unwrap_or_default() == new,
         "a second `init` changed an already-current scaffold.toml"
     );
+
+    // Step 5: anything older than 0.2.0 is refused with a way forward.
+    let restore = Restore::of(&toml_path);
+    fs::write(
+        &toml_path,
+        new.replacen("version = \"0.3.0\"", "version = \"0.1.0\"", 1),
+    )
+    .expect("write 0.1.0 scaffold.toml");
+    let refused = cx.lgs(&dir, &["init"]).run();
+    restore.restore();
+    refused.fails()?.has("0.1.0")?;
+    check!(
+        refused.all().contains("0.5.x") || refused.all().contains("lgs new"),
+        "refusing 0.1.0 names neither logos-scaffold 0.5.x nor `lgs new`: {}",
+        refused.all()
+    );
+    cx.discard(&["migrate"]);
     Ok(())
 }

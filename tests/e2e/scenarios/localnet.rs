@@ -8,7 +8,7 @@ use crate::fixtures;
 use crate::harness::{check, pid_alive, port_free, Ctx, Listener, Restore, R};
 use crate::scenarios::tnode::tn;
 
-pub const PORT: u16 = 3040;
+pub const PORT: u16 = crate::harness::LOCALNET_PORT;
 
 /// A non-loopback address of this host, if it has one.
 pub fn non_loopback_ip() -> Option<std::net::IpAddr> {
@@ -33,10 +33,24 @@ pub fn start_ready(cx: &Ctx) -> R {
     start
         .ok()?
         .has("localnet ready (sequencer pid=")?
-        .has("--listen-address 127.0.0.1")?;
+        .has(&format!("--rpc-listen-address 127.0.0.1:{PORT}"))?;
     check!(
         !port_free(PORT),
         "`localnet start` returned but nothing answers on 127.0.0.1:{PORT}"
+    );
+    // The project-local home: config and chain database.
+    let home = p.path(".scaffold/localnet/home");
+    let entries = crate::scenarios::ls(&home);
+    check!(
+        entries.iter().any(|e| e == "sequencer_config.json")
+            && entries.iter().any(|e| e.starts_with("rocksdb-")),
+        "{} holds no sequencer_config.json and rocksdb-* database: {entries:?}",
+        home.display()
+    );
+    // LEZ's metrics server (0.0.0.0:9000 by default) is disabled on a localnet.
+    check!(
+        port_free(9000),
+        "something listens on port 9000 with localnet up (LEZ's metrics server?)"
     );
     // Loopback only: the RPC has no caller authentication.
     match non_loopback_ip() {
@@ -48,6 +62,50 @@ pub fn start_ready(cx: &Ctx) -> R {
             "loopback-only bind checked through the command line only: host has no other address",
         ),
     }
+    Ok(())
+}
+
+/// LOCALNET-001 step 3 — a restart replays an old chain and still succeeds
+///
+/// Runs late in the suite, on the main project's chain, which has then been
+/// producing a block every 2 s for most of the run.
+pub fn restart_replay(cx: &Ctx) -> R {
+    let p = fixtures::main_localnet(cx)?;
+    let url = format!("http://127.0.0.1:{PORT}");
+    let head = tn(cx, &["blocks", "head", "--url", &url, "--json"])
+        .run()
+        .json()?;
+    let height = head["block_id"].as_u64().unwrap_or(0);
+    // 15 minutes of 2-second blocks.
+    let old_enough = height >= 450;
+    if !old_enough {
+        cx.note(format!(
+            "the chain is only {height} blocks (~{} min) old, under the 15 minutes the step asks for: the restart was checked, the replay wait may not have been",
+            height * 2 / 60
+        ));
+    }
+    cx.lgs(&p.root, &["localnet", "stop"])
+        .timeout(60)
+        .run()
+        .ok()?;
+    cx.localnet_mark(&p, false);
+    let start = cx.lgs(&p.root, &["localnet", "start"]).timeout(900).run();
+    if start.code == Some(0) {
+        cx.localnet_mark(&p, true);
+    }
+    start.ok()?.has("localnet ready (sequencer pid=")?;
+    if start.secs > 20.0 {
+        start.has("sequencer is replaying its chain")?;
+    } else if old_enough {
+        cx.note(format!(
+            "the restart of a {height}-block chain took only {:.0}s: the >20 s replay wait was not exercised",
+            start.secs
+        ));
+    }
+    cx.log(&format!(
+        "restart of a {height}-block chain took {:.1}s",
+        start.secs
+    ));
     Ok(())
 }
 
@@ -122,8 +180,10 @@ pub fn stop_and_survive(cx: &Ctx) -> R {
     cx.localnet_mark(&p, true);
     let pid = cx.localnet_status(&p)?["tracked_pid"].as_u64().unwrap_or(0) as u32;
     shell.signal(libc::SIGHUP);
+    // Generous: the group can still hold `bash` and `logos-scaffold`
+    // finishing its own output when the hangup arrives.
     check!(
-        shell.wait(10).is_some(),
+        shell.wait(30).is_some(),
         "the starting shell did not exit on SIGHUP"
     );
     drop(shell);
@@ -173,7 +233,10 @@ pub fn reset(cx: &Ctx) -> R {
     cx.lgs(&p.root, &["localnet", "reset", "--dry-run"])
         .run()
         .ok()?
-        .has("rocksdb")?;
+        .has("planned: delete sequencer home")?
+        .has(".scaffold/localnet/home")?
+        .has("planned: forget the programs deployed on it")?
+        .has("planned: preserve wallet home")?;
     check!(
         cx.localnet_status(&p)?["tracked_pid"] == pid && state()? == "present",
         "`reset --dry-run` changed something"
@@ -207,6 +270,16 @@ pub fn reset(cx: &Ctx) -> R {
         crate::scenarios::ls(&p.path(".scaffold/wallet")) == wallet_files,
         "the reset touched the wallet files without --reset-wallet"
     );
+    check!(
+        !p.path(".scaffold/state/deployments.json").exists(),
+        "deployments.json survived the reset"
+    );
+    // Step 5: the kept wallet works on the new chain.
+    cx.lgs(&p.root, &["wallet", "topup"])
+        .timeout(600)
+        .run()
+        .ok()?
+        .has("Tx:")?;
     Ok(())
 }
 
@@ -244,7 +317,7 @@ pub fn start_failures(cx: &Ctx) -> R {
             .timeout(fixtures::BUILD_TIMEOUT)
             .run();
         run.fails()?
-            .has("Ensuring localnet")?
+            .has("[2/4] Ensuring localnet...")?
             .has(&format!(
                 "localnet port is in use by another process (pid={me})"
             ))?
@@ -257,12 +330,15 @@ pub fn start_failures(cx: &Ctx) -> R {
     );
 
     // Step 3: the sequencer dies at startup (a corrupt database).
-    let root = p.root.to_string_lossy().into_owned();
-    let pins = tn(cx, &["pins", "--project", &root, "--json"])
-        .run()
-        .json()?;
-    let current = std::path::Path::new(pins["lez_checkout"].as_str().unwrap_or_default())
-        .join("rocksdb/CURRENT");
+    let home = p.path(".scaffold/localnet/home");
+    let db = crate::scenarios::ls(&home)
+        .into_iter()
+        .find(|e| e.starts_with("rocksdb-"))
+        .map(|e| home.join(e));
+    let Some(db) = db else {
+        crate::harness::blocked!("no rocksdb-* database in {}", home.display());
+    };
+    let current = db.join("CURRENT");
     check!(
         current.is_file(),
         "no sequencer database at {}",
@@ -275,6 +351,8 @@ pub fn start_failures(cx: &Ctx) -> R {
         start
             .fails()?
             .has("sequencer process exited before becoming ready")?
+            .has("last logs:")?
+            .has("RocksDb error")?
             .has("logos-scaffold localnet status")?
             .has("logos-scaffold localnet logs --tail 200")?;
     }

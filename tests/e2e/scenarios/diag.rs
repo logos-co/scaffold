@@ -5,6 +5,7 @@ use std::fs;
 use crate::fixtures;
 use crate::harness::{check, Ctx, Listener, Out, Project, Restore, BLACKHOLE, R};
 use crate::scenarios::localnet::PORT;
+use crate::scenarios::stack;
 use crate::scenarios::wallet::set_sequencer_addr;
 
 /// DIAG-005 — Shell completions
@@ -75,6 +76,9 @@ fn doctor(cx: &Ctx, p: &Project) -> Out {
     cx.lgs(&p.root, &["-q", "doctor"]).timeout(300).run()
 }
 
+/// spel v0.7.0's commit: a release other than the stack's.
+const SPEL_V070: &str = "4107dcb14ec0eb64e9e80a9691a3df0b9acd3c2b";
+
 /// DIAG-001 — doctor gives actionable checks, also as JSON
 pub fn doctor_checks(cx: &Ctx) -> R {
     let (p, _) = fixtures::main_built(cx, false)?;
@@ -98,10 +102,17 @@ pub fn doctor_checks(cx: &Ctx) -> R {
         guest.detail.starts_with("local"),
         "`guest build` does not name the mode: {guest:?}"
     );
-    for name in ["logos-blockchain-circuits", "cache root"] {
+    for name in [
+        "lez pin matches scaffold default",
+        "spel pin matches scaffold default",
+        "spel vendors matching LEZ",
+        "project code targets the LEZ pin",
+        "cache root",
+    ] {
         check!(
-            !row(&out, name).status.is_empty(),
-            "doctor has no `{name}` row"
+            row(&out, name).status == "PASS",
+            "doctor's `{name}` row is not PASS on a fresh project: {:?}",
+            row(&out, name)
         );
     }
     let v = cx
@@ -112,54 +123,54 @@ pub fn doctor_checks(cx: &Ctx) -> R {
     for key in ["status", "summary", "checks", "next_steps"] {
         check!(!v[key].is_null(), "`doctor --json` has no `{key}`");
     }
+    let verdicts = |out: &Out| -> Vec<(String, String)> {
+        rows(out).into_iter().map(|r| (r.name, r.status)).collect()
+    };
+    let baseline = verdicts(&out);
 
-    // Steps 2-3: a circuits install that does not match the config.
+    // Step 2: spel pinned to another release.
     {
         let _restore = Restore::of(&p.path("scaffold.toml"));
         let toml = p.toml();
-        let version = crate::scenarios::toml_value(
-            &crate::scenarios::toml_section(&toml, "[circuits]"),
-            "version",
-        )
-        .unwrap_or_default();
-        let wrong = toml.replacen(
-            &format!("[circuits]\nversion = \"{version}\""),
-            "[circuits]\nversion = \"0.0.1\"",
-            1,
-        );
+        let other = toml.replacen(stack::SPEL_SHA, SPEL_V070, 1);
         check!(
-            wrong != toml,
-            "could not edit [circuits].version in scaffold.toml"
+            other != toml,
+            "could not edit [repos.spel].pin in scaffold.toml"
         );
-        fs::write(p.path("scaffold.toml"), wrong).expect("write scaffold.toml");
+        fs::write(p.path("scaffold.toml"), other).expect("write scaffold.toml");
         let out = doctor(cx, &p);
-        out.fails()?;
-        let r = row(&out, "logos-blockchain-circuits");
+        let pin = row(&out, "spel pin matches scaffold default");
         check!(
-            r.status == "FAIL"
-                && r.detail.contains("configured [circuits].version=0.0.1")
-                && r.detail.contains(".scaffold/circuits")
-                && r.remediation.contains("logos-scaffold setup"),
-            "circuits version mismatch row: {r:?}"
+            pin.status == "WARN"
+                && pin.detail.contains(SPEL_V070)
+                && pin.detail.contains(stack::SPEL_SHA)
+                && pin.remediation.contains(stack::SPEL_SHA),
+            "`spel pin matches scaffold default` for a v0.7.0 pin: {pin:?}"
         );
+        for name in ["repo spel", "spel binary"] {
+            let r = row(&out, name);
+            check!(
+                r.status == "FAIL" && r.remediation.contains("logos-scaffold setup"),
+                "`{name}` for a spel pin that is not set up: {r:?}"
+            );
+        }
+        let vendors = row(&out, "spel vendors matching LEZ");
+        check!(
+            vendors.detail.contains("skipped"),
+            "`spel vendors matching LEZ` should be skipped until that spel is cloned: {vendors:?}"
+        );
+    }
 
-        let empty = cx.empty_dir("empty-circuits");
-        let moved = toml.replacen(
-            "[circuits]\n",
-            &format!("[circuits]\ninstall_dir = \"{}\"\n", empty.display()),
-            1,
-        );
-        fs::write(p.path("scaffold.toml"), moved).expect("write scaffold.toml");
+    // Step 3: a leftover [circuits] table is ignored like any unknown table.
+    {
+        let _restore = Restore::of(&p.path("scaffold.toml"));
+        p.append_toml("\n[circuits]\nversion = \"0.4.2\"\n");
         let out = doctor(cx, &p);
-        let r = row(&out, "logos-blockchain-circuits");
+        out.ok()?;
         check!(
-            r.status == "FAIL"
-                && r.detail.contains(&format!(
-                    "missing configured circuits release at {}",
-                    empty.display()
-                ))
-                && r.remediation.contains("logos-scaffold setup"),
-            "missing circuits install row: {r:?}"
+            verdicts(&out) == baseline,
+            "a leftover [circuits] table changed doctor's verdicts:\n{}",
+            out.stdout
         );
     }
 
@@ -268,13 +279,14 @@ pub fn report_bundle(cx: &Ctx) -> R {
     Ok(())
 }
 
-/// DIAG-006 — doctor checks the wallet's sequencer address in either config shape
+/// DIAG-006 — doctor checks the wallet's sequencer address
 pub fn wallet_sequencer_address(cx: &Ctx) -> R {
     let p = fixtures::main_localnet(cx)?;
     let config = p.wallet_config();
     let net = |out: &Out| row(out, "wallet network config");
     let local = format!("http://127.0.0.1:{PORT}");
 
+    // Step 1.
     let out = doctor(cx, &p);
     check!(
         net(&out).status == "PASS",
@@ -282,16 +294,8 @@ pub fn wallet_sequencer_address(cx: &Ctx) -> R {
         net(&out)
     );
 
-    // A wrong port is not a prefix match.
-    {
-        let _g = set_sequencer_addr(&p, &format!("http://127.0.0.1:{PORT}0"))?;
-        let r = net(&doctor(cx, &p));
-        check!(
-            r.status == "WARN" && r.detail.contains(&format!("127.0.0.1:{PORT}0")),
-            "port {PORT}0 must not pass for {PORT}: {r:?}"
-        );
-    }
-    // An address that never answers: seconds, not minutes.
+    // Steps 2-3: an address that never answers costs seconds, not minutes,
+    // and a top-level key the wallet never reads does not change that.
     if cx.caps.blackhole {
         let far = format!("http://{BLACKHOLE}:{PORT}");
         let _g = set_sequencer_addr(&p, &far)?;
@@ -301,9 +305,9 @@ pub fn wallet_sequencer_address(cx: &Ctx) -> R {
         check!(
             r.status == "WARN"
                 && r.detail.contains(&far)
-                && r.remediation.contains("sequencers[0].sequencer_addr")
-                && r.remediation
-                    .contains(".scaffold/wallet/wallet_config.json"),
+                && r.remediation.contains(&format!(
+                    "Set sequencer.sequencer_addr in .scaffold/wallet/wallet_config.json to {local}"
+                )),
             "`wallet network config` for an unreachable address: {r:?}"
         );
         let usable = row(&out, "wallet usability");
@@ -314,36 +318,42 @@ pub fn wallet_sequencer_address(cx: &Ctx) -> R {
                 )),
             "`wallet usability` for an unreachable address: {usable:?}"
         );
-        // A top-level key next to `sequencers` is never read by the v0.2.4 wallet.
         let mut v: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&config).unwrap_or_default())
                 .unwrap_or_default();
-        if v["sequencers"].is_array() {
-            v["sequencer_addr"] = serde_json::Value::String(local.clone());
-            fs::write(&config, v.to_string()).expect("write wallet config");
-            let r = net(&doctor(cx, &p));
-            check!(
-                r.status == "WARN" && r.detail.contains(&far),
-                "an unread top-level sequencer_addr changed the verdict: {r:?}"
-            );
-        }
+        v["sequencer_addr"] = serde_json::Value::String(local.clone());
+        fs::write(&config, v.to_string()).expect("write wallet config");
+        let r = net(&doctor(cx, &p));
+        check!(
+            r.status == "WARN" && r.detail.contains(&far),
+            "an unread top-level sequencer_addr changed the verdict: {r:?}"
+        );
     } else {
         cx.note(format!(
-            "unreachable-address steps not run: {BLACKHOLE} is not a black hole on this host"
+            "steps 2-3 not run: {BLACKHOLE} is not a black hole on this host"
         ));
     }
-    // The pre-v0.2.4 shape, and a file that does not parse.
+    // Step 4: a wrong port is not a prefix match.
+    {
+        let _g = set_sequencer_addr(&p, &format!("{local}0"))?;
+        let r = net(&doctor(cx, &p));
+        check!(
+            r.status == "WARN" && r.detail.contains(&format!("127.0.0.1:{PORT}0")),
+            "port {PORT}0 must not pass for {PORT}: {r:?}"
+        );
+    }
+    // Step 5: only a top-level key, which the wallet does not read.
     let _restore = Restore::of(&config);
-    fs::write(&config, "{\"sequencer_addr\": \"http://10.0.0.1:3040\"}").expect("write");
+    fs::write(&config, format!("{{\"sequencer_addr\": \"{local}\"}}")).expect("write");
     let r = net(&doctor(cx, &p));
     check!(
         r.status == "WARN"
-            && r.detail.contains("http://10.0.0.1:3040")
-            && r.remediation.contains("sequencer_addr")
-            && !r.remediation.contains("sequencers[0]"),
-        "old-shape config: {r:?}"
+            && r.detail
+                .contains("wallet config names no sequencer address"),
+        "a config with only a top-level sequencer_addr: {r:?}"
     );
-    fs::write(&config, "{ \"sequencers\": [ ").expect("write");
+    // Step 6: a file that does not parse.
+    fs::write(&config, "{ \"sequencer\": { ").expect("write");
     let r = net(&doctor(cx, &p));
     check!(
         r.status == "WARN"

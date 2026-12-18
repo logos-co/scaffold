@@ -22,6 +22,37 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
+/// The release stack the scenarios name (`.dogfooding/product.md`, "Release
+/// stack"). The sync check that plain `cargo test` runs fails when one of
+/// these no longer appears in `src/constants.rs` or the default template, so
+/// a stack bump cannot leave the suite asserting the old one.
+pub mod stack {
+    pub const LEZ_TAG: &str = "v0.4.1";
+    pub const LEZ_SHA: &str = "347821138182b9daf09b5a8472ef003d959f51b2";
+    pub const SPEL_TAG: &str = "v0.8.1";
+    pub const SPEL_SHA: &str = "2258072f167dbde78ce0d5566bcc5b06ed8b4675";
+    /// The `r0vm` scaffold provisions; the template pins `risc0-zkvm` to it.
+    pub const RISC0: &str = "3.1.0";
+    /// LEZ's Rust toolchain, which the default template adopts.
+    pub const TOOLCHAIN: &str = "1.98.1";
+    /// The localnet's genesis-funded dev account `setup` imports.
+    pub const DEV_FUNDER: &str = "7VDm7YRPvimbZgCzuFqCGf6RwPsTV3XY5W9DzT71oain";
+    /// The one clock account at the default pin.
+    pub const CLOCK: &str = "4BdcjoXkq786TMWcBGGHqcxeLYMZmn17rL4eM9ZyRWNT";
+
+    /// `(value, file it must appear in)` for the sync check.
+    pub const SOURCES: &[(&str, &str)] = &[
+        (LEZ_TAG, "src/constants.rs"),
+        (LEZ_SHA, "src/constants.rs"),
+        (SPEL_TAG, "src/constants.rs"),
+        (SPEL_SHA, "src/constants.rs"),
+        (RISC0, "templates/default/Cargo.toml.template"),
+        (TOOLCHAIN, "templates/default/rust-toolchain.toml"),
+        (DEV_FUNDER, ".dogfooding/features/setup-and-build.md"),
+        (CLOCK, ".dogfooding/features/test-node-rpc.md"),
+    ];
+}
+
 /// The body of a `[section]` of a TOML document: the lines up to the next
 /// table header.
 pub fn toml_section(text: &str, header: &str) -> String {

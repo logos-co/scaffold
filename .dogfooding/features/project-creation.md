@@ -70,7 +70,7 @@ Freshly built `$SCAFFOLD_BIN`, a writable `$SCRATCH_ROOT`, and network access: t
 - Exit 0, and the output names the path, LEZ pin and cache root.
 - `scaffold.toml` says `version = "0.3.0"`, has `[wallet]` with `home_dir`, and has neither
   `[circuits]` nor a `binary =` line.
-- `src/bin/` contains LEZ's six `run_hello_world*.rs` runners, every LEZ git dependency
+- `src/bin/` contains LEZ's seven `run_hello_world*.rs` runners, every LEZ git dependency
   carries the `[repos.lez].pin` revision, `risc0-zkvm` is `"=3.1.0"`, and the toolchain
   channel is `1.98.1` (LEZ v0.4.1's). `.cargo/config.toml` sets `HOST_CC`/`HOST_CXX` (the
   values `lgs build` uses, so `lgs` and plain `cargo` share one build cache).

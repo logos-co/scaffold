@@ -76,19 +76,12 @@ pub fn main_built(cx: &Ctx, owner: bool) -> R<(Project, Out)> {
     Ok((p, out))
 }
 
-/// The main project with its localnet running and a seeded default wallet.
+/// The main project with its localnet running and its default wallet.
 pub fn main_localnet(cx: &Ctx) -> R<Project> {
     let (p, _) = main_setup(cx, false)?;
     cx.localnet_up(&p)?;
     if p.default_address().is_none() {
-        // `setup` defers seeding when no sequencer is running (LEZ v0.2.4+).
-        let seed = cx.lgs(&p.root, &["setup"]).timeout(BUILD_TIMEOUT).run();
-        if seed.code != Some(0) || p.default_address().is_none() {
-            blocked!(
-                "default wallet was not seeded with localnet up: {}",
-                crate::harness::tail(&seed.all(), 800)
-            );
-        }
+        blocked!("`setup` left no default_address in .scaffold/state/wallet.state");
     }
     Ok(p)
 }

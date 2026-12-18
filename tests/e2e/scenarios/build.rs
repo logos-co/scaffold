@@ -2,6 +2,7 @@
 
 use crate::fixtures;
 use crate::harness::{check, Ctx, R};
+use crate::scenarios::stack;
 
 /// BUILD-003 — Missing Docker toolchain fails fast with an escape hatch
 pub fn missing_docker_toolchain(cx: &Ctx) -> R {
@@ -74,12 +75,11 @@ pub fn guest_bins(dir: &std::path::Path, marker: &str) -> Vec<std::path::PathBuf
 pub fn setup_builds_toolchain(cx: &Ctx) -> R {
     let (p, out) = fixtures::main_setup(cx, true)?;
     out.has("setup complete")?
-        .lacks("could not seed default wallet automatically")?;
-    check!(
-        out.all().contains("default wallet seeded")
-            || out.all().contains("default wallet seeding deferred"),
-        "setup printed none of the default-wallet seeding lines"
-    );
+        .has(&format!(
+            "imported the localnet dev funder account Public/{}",
+            stack::DEV_FUNDER
+        ))?
+        .has("default wallet: Public/")?;
     let root = p.root.to_string_lossy().into_owned();
     let pins = cx
         .lgs(
@@ -96,12 +96,8 @@ pub fn setup_builds_toolchain(cx: &Ctx) -> R {
             lez.display()
         );
     }
-    check!(
-        p.path(".scaffold/circuits/pol/verification_key.json")
-            .is_file(),
-        "setup did not materialize the circuits into .scaffold/circuits"
-    );
-    // Nothing is installed to PATH.
+    // Step 3: nothing on PATH; the wallet targets the project's localnet
+    // port; the default account is recorded.
     for tool in ["wallet", "spel", "sequencer_service"] {
         let found = cx.sh(&p.root, &format!("command -v {tool}")).run();
         check!(
@@ -113,6 +109,32 @@ pub fn setup_builds_toolchain(cx: &Ctx) -> R {
             found.stdout.trim()
         );
     }
+    let config: serde_json::Value =
+        serde_json::from_str(&p.read(".scaffold/wallet/wallet_config.json")).unwrap_or_default();
+    let addr = config["sequencer"]["sequencer_addr"].as_str().unwrap_or("");
+    check!(
+        addr == format!("http://127.0.0.1:{}", crate::harness::LOCALNET_PORT),
+        "the wallet config does not target the project's localnet port: sequencer.sequencer_addr = {addr:?}"
+    );
+    let Some(default) = p.default_address() else {
+        crate::harness::fail!("wallet.state has no default_address=Public/<id>");
+    };
+
+    // Step 4: a re-run rebuilds nothing and keeps the account.
+    let again = cx
+        .lgs(&p.root, &["setup"])
+        .timeout(fixtures::BUILD_TIMEOUT)
+        .run();
+    again
+        .ok()?
+        .within(120.0)?
+        .has("default wallet already configured")?
+        .lacks("Compiling")?;
+    check!(
+        p.default_address().as_deref() == Some(default.as_str()),
+        "a second `setup` changed the default account from {default} to {:?}",
+        p.default_address()
+    );
     Ok(())
 }
 
@@ -190,51 +212,5 @@ pub fn local_guest_build(cx: &Ctx) -> R {
         !runtime.contains("guest builds will fail"),
         "doctor warns that guest builds will fail in a local-guest project: {runtime:?}"
     );
-    Ok(())
-}
-
-/// BUILD-006 — setup --prebuilt installs only a verified sequencer
-pub fn prebuilt_sequencer(cx: &Ctx) -> R {
-    // A cache root where the pin's sequencer is not built, so the prebuilt
-    // path is taken.
-    let cache = cx.empty_dir("prebuilt-cache");
-    let cache_s = cache.to_string_lossy().into_owned();
-    let _ = std::fs::remove_dir_all(cx.work.join("prebuilt"));
-    cx.lgs(&cx.work, &["new", "prebuilt", "--cache-root", &cache_s])
-        .env_remove("LOGOS_SCAFFOLD_CACHE_ROOT")
-        .timeout(900)
-        .run()
-        .ok()?;
-    let root = cx.work.join("prebuilt");
-    // Without `cargo` the command stops by itself at its first build, so the
-    // download-or-fallback decision is seen without compiling LEZ here
-    // (BUILD-001's subject) and without killing anything.
-    let setup = cx
-        .lgs(&root, &["setup", "--prebuilt"])
-        .env_remove("LOGOS_SCAFFOLD_CACHE_ROOT")
-        .env("PATH", crate::harness::path_without("cargo"))
-        .timeout(900)
-        .run();
-    setup.has("Checking for prebuilt binaries (tag: ")?;
-    let installed = crate::scenarios::files_under(&cache.join("repos/lez"), &[])
-        .iter()
-        .any(|f| f.ends_with("target/release/sequencer_service"));
-    let text = setup.all();
-    if text.contains("falling back to source build")
-        || text.contains("not installing an unverified binary")
-    {
-        check!(
-            !installed,
-            "a sequencer binary was installed although the prebuilt was not verified"
-        );
-        cx.note("no verified prebuilt for this pin: fallback to the source build seen, verification path not exercised");
-    } else {
-        check!(
-            installed,
-            "`setup --prebuilt` printed no fallback line and installed no sequencer:\n{}",
-            crate::harness::tail(&text, 1200)
-        );
-    }
-    cx.discard(&["prebuilt-cache", "prebuilt"]);
     Ok(())
 }

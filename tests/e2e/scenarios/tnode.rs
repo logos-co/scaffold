@@ -25,7 +25,8 @@ pub fn pins(cx: &Ctx) -> R {
         .ok()?
         .has("lez ref:")?
         .has("lez checkout:")?
-        .has("circuits version:")?;
+        .has("sequencer binary:")?
+        .lacks("circuits")?;
     let v = tn(cx, &["pins", "--project", &root, "--json"])
         .run()
         .json()?;
@@ -37,21 +38,18 @@ pub fn pins(cx: &Ctx) -> R {
         "lez_checkout",
         "checkout_ownership",
         "sequencer_binary",
-        "circuits_version",
-        "circuits_version_origin",
-        "circuits_path",
     ] {
         check!(v[key].is_string(), "`pins --json` has no `{key}`: {v}");
     }
+    check!(
+        !v.as_object()
+            .is_some_and(|o| o.keys().any(|k| k.contains("circuits"))),
+        "`pins --json` still reports circuits fields: {v}"
+    );
     let toml = p.toml();
     check!(
-        v["circuits_version"].as_str()
-            == toml_value(&toml_section(&toml, "[circuits]"), "version").as_deref(),
-        "pins reports circuits {} but scaffold.toml says otherwise",
-        v["circuits_version"]
-    );
-    check!(
         v["lez_ref"].as_str() == toml_value(&toml_section(&toml, "[repos.lez]"), "pin").as_deref()
+            && v["lez_source_origin"] == "project_config"
             && v["lez_ref_origin"] == "project_config"
             && v["checkout_ownership"] == "managed_cache",
         "pins does not follow the project's LEZ pin: {v}"
@@ -182,11 +180,16 @@ pub fn prepare_and_doctor(cx: &Ctx) -> R {
     let (fresh, created) = fixtures::create(cx, "tn-fresh", &[]);
     created.ok()?;
     let fresh_root = fresh.root.to_string_lossy().into_owned();
+    // Through an empty cache root: the checkout and binary live in the
+    // cache, where the main project may already have built them.
+    let empty_cache = cx.empty_dir("tn-empty-cache");
     let cold = tn(cx, &["doctor", "--project", &fresh_root])
+        .env("LOGOS_SCAFFOLD_CACHE_ROOT", empty_cache.clone())
         .timeout(300)
         .run();
     cold.fails()?
         .has("FAIL")?
+        .has("sequencer")?
         .has("test-node prepare")?
         .has("test-node doctor reported failing checks")?
         .lacks("panicked")?;
@@ -200,8 +203,6 @@ pub fn prepare_and_doctor(cx: &Ctx) -> R {
         "checkout_ownership",
         "lez_commit",
         "sequencer_binary",
-        "circuits_version",
-        "circuits_path",
     ] {
         check!(pj[key].is_string(), "`prepare --json` has no `{key}`: {pj}");
     }
@@ -254,7 +255,9 @@ pub fn prepare_and_doctor(cx: &Ctx) -> R {
         oj["checkout"].as_str() == Some(&*dest.to_string_lossy())
             && oj["checkout_ownership"] == "managed_cache"
             && oj["lez_commit"].as_str() == Some(pin.as_str())
-            && oj["circuits_path"] == pj["circuits_path"],
+            && oj["sequencer_binary"]
+                .as_str()
+                .is_some_and(|b| b.starts_with(&*dest.to_string_lossy())),
         "`prepare --cache-root --lez-ref` reported {oj}"
     );
     check!(
@@ -284,6 +287,16 @@ pub fn start_inspect_stop(cx: &Ctx) -> R {
             node.json
         );
     }
+    check!(
+        node.json["config_path"].as_str()
+            == Some(
+                &*Path::new(&node.dir)
+                    .join("home/sequencer_config.json")
+                    .to_string_lossy()
+            ),
+        "`config_path` is not the node's home config <state_dir>/home/sequencer_config.json: {}",
+        node.json
+    );
     let port = node.port();
     check!(
         port != 0 && port != super::localnet::PORT,
@@ -335,16 +348,11 @@ pub fn start_inspect_stop(cx: &Ctx) -> R {
     .run()
     .fails()?
     .has("unknown test node")?;
-    // The node never writes into the LEZ checkout, and the circuits exist.
+    // The node never writes into the LEZ checkout.
     let checkout = lez_checkout(cx, &p)?;
     check!(
         git(cx, &checkout, &["status", "--short"]).is_empty(),
         "the LEZ checkout has new or modified files after a node ran"
-    );
-    check!(
-        p.path(".scaffold/circuits/pol/verification_key.json")
-            .is_file(),
-        "no circuits install"
     );
 
     // A relative --project, and a caller-chosen work dir.
@@ -484,22 +492,35 @@ pub fn run_wrapper(cx: &Ctx) -> R {
             None => crate::harness::fail!("no `<port> <time>` line from a parallel run:\n{text}"),
         }
     }
-    let mut ports: Vec<u16> = starts.iter().map(|s| s.0).collect();
-    ports.sort_unstable();
-    ports.dedup();
-    check!(ports.len() == 3, "parallel nodes shared a port: {starts:?}");
+    // Nodes that ran at the same time have different ports. Each child
+    // sleeps 6 s, so two starts less than 6 s apart overlapped. A node that
+    // started after another stopped may be handed the port it freed.
+    for (i, a) in starts.iter().enumerate() {
+        for b in &starts[i + 1..] {
+            check!(
+                a.1.abs_diff(b.1) >= 6 || a.0 != b.0,
+                "two nodes that ran at the same time shared port {}: {starts:?}",
+                a.0
+            );
+        }
+    }
     let mut times: Vec<u64> = starts.iter().map(|s| s.1).collect();
     times.sort_unstable();
     check!(
         times[2] >= times[0] + 5,
         "with --parallel 2 the third node started while two were still running: {starts:?}"
     );
-    std::thread::sleep(Duration::from_secs(1));
-    let after = pids_named("sequencer_servi");
-    check!(
-        after.iter().all(|pid| before.contains(pid)),
-        "`test-node run` left a sequencer behind: before {before:?}, after {after:?}"
-    );
+    // Step 4: no node is left over.
+    if cfg!(target_os = "linux") {
+        std::thread::sleep(Duration::from_secs(1));
+        let after = pids_named("sequencer_servi");
+        check!(
+            after.iter().all(|pid| before.contains(pid)),
+            "`test-node run` left a sequencer behind: before {before:?}, after {after:?}"
+        );
+    } else {
+        cx.note("step 4 (no sequencer left over) not checked: the process-name probe is Linux-only (`sequencer_servi`, comm truncated to 15 characters)");
+    }
     Ok(())
 }
 
