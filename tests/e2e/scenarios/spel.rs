@@ -249,11 +249,13 @@ pub fn deploy_and_invoke(cx: &Ctx) -> R {
         send.code,
         send.all()
     );
-    send.has("fee")?;
+    send.has("Fee charged:")?;
     // Steps 4-5: the state, whatever wallet home the shell exports.
     let target = format!("alice@{NAME}");
     let count_two = |o: &crate::harness::Out| {
-        o.code == Some(0) && o.stdout.contains("\"count\"") && o.stdout.contains("2")
+        // spel prints the state on stdout or stderr depending on the command.
+        let text = o.all().replace(' ', "");
+        o.code == Some(0) && (text.contains("\"count\":\"2\"") || text.contains("\"count\":2"))
     };
     let inspected = cx.poll(60, 3000, || {
         let o = cx
