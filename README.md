@@ -6,7 +6,8 @@ against a local execution zone.
 > **Use `lgs`.** `cargo install logos-scaffold` installs the same command under
 > two names, `logos-scaffold` and the short **`lgs`**. Everything here, every
 > `--help` and every hint the CLI prints uses `lgs`, and Tab completion works
-> for both.
+> for both. Typing the long name in a terminal shows a one-time tip about `lgs`
+> (`-q` / `LOGOS_SCAFFOLD_QUIET=1` silences it).
 
 [![crates.io](https://img.shields.io/crates/v/logos-scaffold.svg)](https://crates.io/crates/logos-scaffold)
 [![docs.rs](https://img.shields.io/docsrs/logos-scaffold)](https://docs.rs/logos-scaffold)

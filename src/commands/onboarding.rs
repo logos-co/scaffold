@@ -15,16 +15,18 @@ pub(crate) fn interactive() -> bool {
 /// never again. A marker file under `$XDG_CACHE_HOME/logos-scaffold/` records
 /// it; when it cannot be written, nothing is printed rather than nagging.
 pub(crate) fn say_once(key: &str, message: &str) {
-    let Some(dir) = cache_dir() else {
-        return;
-    };
+    if let Some(dir) = cache_dir() {
+        if first_time(&dir, key) {
+            eprintln!("{message}");
+        }
+    }
+}
+
+/// Record `key` under `dir`; true only the first time, and only when the
+/// marker could be written (so an unwritable cache never nags).
+fn first_time(dir: &std::path::Path, key: &str) -> bool {
     let marker = dir.join(format!("{key}-shown"));
-    if marker.exists() || fs::create_dir_all(&dir).is_err() {
-        return;
-    }
-    if fs::write(&marker, b"").is_ok() {
-        eprintln!("{message}");
-    }
+    !marker.exists() && fs::create_dir_all(dir).is_ok() && fs::write(&marker, b"").is_ok()
 }
 
 fn cache_dir() -> Option<PathBuf> {
@@ -47,5 +49,33 @@ pub(crate) fn alias_tip(bin_name: &str, quiet: bool) {
             "tip: `lgs` is the short name for `logos-scaffold` (same command, installed \
              alongside it): `lgs run`, `lgs doctor`, …",
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_time_is_true_once_per_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("logos-scaffold");
+        assert!(first_time(&cache, "lgs-tip"));
+        assert!(cache.join("lgs-tip-shown").is_file());
+        assert!(!first_time(&cache, "lgs-tip"), "a second time stays silent");
+        assert!(
+            first_time(&cache, "completions-hint"),
+            "keys are independent"
+        );
+    }
+
+    #[test]
+    fn first_time_is_false_when_the_marker_cannot_be_written() {
+        let dir = tempfile::tempdir().unwrap();
+        // A file where the cache directory should be: nothing can be recorded,
+        // so nothing is said (it would otherwise repeat on every run).
+        let blocked = dir.path().join("logos-scaffold");
+        fs::write(&blocked, b"").unwrap();
+        assert!(!first_time(&blocked, "lgs-tip"));
     }
 }

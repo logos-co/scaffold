@@ -12,7 +12,15 @@ lgs test-node start --help
 ```
 
 Global `-q` / `--quiet` (or `LOGOS_SCAFFOLD_QUIET=1`) suppresses echoed
-external commands.
+external commands, and the one-time notices below.
+
+Run as `logos-scaffold` in a terminal (stdin and stderr are terminals, `CI`
+unset), the first command prints `tip: \`lgs\` is the short name for
+\`logos-scaffold\` …` to stderr, once: an empty marker file,
+`${XDG_CACHE_HOME:-~/.cache}/logos-scaffold/lgs-tip-shown`, records that it was
+shown. It never appears for `lgs`, scripts, pipes or CI, nor under `-q` /
+`LOGOS_SCAFFOLD_QUIET=1` (set that in, for example, a container whose `HOME` is
+fresh on every start). Deleting the marker shows it again.
 
 The flags below were verified against logos-scaffold 0.6.0. `--help` is
 always authoritative.

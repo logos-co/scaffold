@@ -144,10 +144,13 @@ terminal. A CREATE-001 project for step 3.
 ### Steps
 1. `for i in 1 2; do script -qec "env -u CI HOME=$H LOGOS_SCAFFOLD_NO_AUTO_COMPLETIONS=1 ${SCAFFOLD_BIN%/*}/logos-scaffold --version" /dev/null; done`
 2. `H2=$(mktemp -d); script -qec "env -u CI HOME=$H2 LOGOS_SCAFFOLD_NO_AUTO_COMPLETIONS=1 ${SCAFFOLD_BIN%/*}/lgs --version" /dev/null; env HOME=$H2 ${SCAFFOLD_BIN%/*}/logos-scaffold --version; ls -A $H2`
-3. In the project with localnet stopped: `"$SCAFFOLD_BIN" doctor 2>&1 | grep -c 'logos-scaffold '; "$SCAFFOLD_BIN" doctor 2>&1 | grep -c 'lgs '`
+3. In the project with localnet stopped:
+   `"$SCAFFOLD_BIN" doctor 2>&1 | grep -cE 'logos-scaffold (setup|run|build|doctor|localnet|deploy|wallet|new|init|basecamp|spel|report|tui|test-node|completions)'; "$SCAFFOLD_BIN" doctor 2>&1 | grep -c 'lgs '`
+   (anchored on a command: `doctor` also prints the cache root, whose default path
+   `~/.cache/logos-scaffold` is not a hint)
 
 ### Success criteria
 - Step 1: the tip appears on the first run only.
 - Step 2 prints no tip and `ls` lists nothing.
-- Step 3: the first count is `0` (no `logos-scaffold <command>` hint) and the second is
-  non-zero.
+- Step 3: the first count is `0` (no `logos-scaffold <command>` hint, even on the default
+  cache root) and the second is non-zero.

@@ -4570,6 +4570,28 @@ fn completions_install_writes_where_the_shell_looks_and_is_idempotent() {
         .is_file());
 }
 
+/// The one-time `lgs` tip is for people at a terminal: run as
+/// `logos-scaffold` from a script or pipe, it prints nothing and records
+/// nothing (so it is still shown once the person runs it interactively).
+#[test]
+fn non_interactive_runs_print_no_lgs_tip_and_write_no_marker() {
+    let home = tempdir().expect("tempdir");
+    let cache = home.path().join("cache");
+    Command::new(assert_cmd::cargo::cargo_bin!("logos-scaffold"))
+        .env("HOME", home.path())
+        .env("XDG_CACHE_HOME", &cache)
+        .env_remove("CI")
+        .env_remove("LOGOS_SCAFFOLD_QUIET")
+        .arg("--version")
+        .assert()
+        .success()
+        .stderr(predicate::str::is_empty());
+    assert!(
+        !cache.join("logos-scaffold/lgs-tip-shown").exists(),
+        "a non-interactive run must not use up the tip"
+    );
+}
+
 /// Without a terminal (scripts, CI, these tests) a normal command never
 /// touches the user's completion directories.
 #[test]
