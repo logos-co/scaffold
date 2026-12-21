@@ -8,24 +8,99 @@ use std::time::Duration;
 use anyhow::{bail, Context};
 use serde_json::Value;
 
-use crate::constants::{DEFAULT_WALLET_PASSWORD, WALLET_BIN_REL_PATH, WALLET_HOME_ENV_VARS};
+use crate::constants::{WALLET_BIN_REL_PATH, WALLET_HOME_ENV, WALLET_PASSWORD_ENV};
 use crate::doctor_checks::one_line;
+use crate::lez::{DEV_FUNDER_ACCOUNT_ID, DEV_FUNDER_SECRET, WALLET_CONFIG_FILE};
 use crate::model::Project;
+use crate::process::run_capture;
 use crate::project::resolve_repo_path;
 use crate::state::write_text;
 use crate::DynResult;
 
-pub(crate) const WALLET_CONFIG_PRIMARY: &str = "wallet_config.json";
-pub(crate) const WALLET_CONFIG_FALLBACK: &str = "config.json";
-
-/// Point a wallet subprocess at `wallet_home` under every env var name the
-/// vendored wallet binary may read (see [`WALLET_HOME_ENV_VARS`]). The path is
-/// passed as an `OsStr` (not via `to_string_lossy`) so a non-UTF8 wallet-home
-/// path reaches the child verbatim instead of being corrupted.
+/// Point a wallet subprocess at the project wallet: its home
+/// ([`WALLET_HOME_ENV`]) and its storage password ([`WALLET_PASSWORD_ENV`]),
+/// which the LEZ wallet reads instead of prompting — so no scaffold-driven
+/// wallet command ever waits on a TTY. The path is passed as an `OsStr` (not
+/// via `to_string_lossy`) so a non-UTF8 wallet-home path reaches the child
+/// verbatim instead of being corrupted.
 pub(crate) fn set_wallet_home_env(command: &mut Command, wallet_home: impl AsRef<OsStr>) {
-    for name in WALLET_HOME_ENV_VARS {
-        command.env(name, wallet_home.as_ref());
+    command.env(WALLET_HOME_ENV, wallet_home.as_ref());
+    command.env(WALLET_PASSWORD_ENV, wallet_password());
+}
+
+/// Import the localnet's genesis-funded dev account into the wallet unless it
+/// is there already (creating the wallet storage on first use). Returns
+/// whether it imported. Local only: needs no running sequencer.
+pub(crate) fn ensure_dev_funder_imported(
+    wallet_binary: &Path,
+    wallet_home: &Path,
+) -> DynResult<bool> {
+    let run = |args: &[&str], label: &str| -> DynResult<String> {
+        let mut command = Command::new(wallet_binary);
+        set_wallet_home_env(&mut command, wallet_home);
+        command.args(args);
+        Ok(run_capture(&mut command, label)?.stdout)
+    };
+    if run(&["account", "list"], "wallet account list")?.contains(DEV_FUNDER_ACCOUNT_ID) {
+        return Ok(false);
     }
+    run(
+        &["account", "import", "public", "--secret", DEV_FUNDER_SECRET],
+        "wallet account import (dev funder)",
+    )?;
+    Ok(true)
+}
+
+/// Make the project wallet usable: create its storage on first use, import
+/// the localnet's genesis-funded dev account (the source `wallet topup`
+/// transfers from), and record a default account — a fresh public account of
+/// the wallet's own — when none is set. All local: none of these steps talk
+/// to a sequencer, so `setup` can run them before any localnet exists.
+/// Idempotent.
+pub(crate) fn ensure_project_wallet(
+    project_root: &Path,
+    wallet_home: &Path,
+    wallet_binary: &Path,
+) -> DynResult<()> {
+    let wallet = |args: &[&str], label: &str| -> DynResult<String> {
+        let mut command = Command::new(wallet_binary);
+        set_wallet_home_env(&mut command, wallet_home);
+        command.args(args);
+        let out = run_capture(&mut command, label)?;
+        Ok(out.stdout)
+    };
+
+    if ensure_dev_funder_imported(wallet_binary, wallet_home)? {
+        println!("imported the localnet dev funder account Public/{DEV_FUNDER_ACCOUNT_ID}");
+    }
+
+    match read_default_wallet_address(project_root) {
+        Ok(Some(existing)) => {
+            println!("default wallet already configured: {existing}");
+            return Ok(());
+        }
+        Ok(None) => {}
+        Err(err) => println!("warning: {err:#}; creating a new default account"),
+    }
+    let created = wallet(
+        &["account", "new", "public", "--label", "default"],
+        "wallet account new public",
+    )
+    .or_else(|_| {
+        // The label is taken (a wallet home that outlived its
+        // `wallet.state`): make an unlabelled account instead.
+        wallet(&["account", "new", "public"], "wallet account new public")
+    })?;
+    let Some(address) = first_public_address_in_listing(&created) else {
+        bail!("`wallet account new public` printed no account id:\n{created}");
+    };
+    let normalized = write_default_wallet_address(project_root, &address)?;
+    println!("default wallet: {normalized}");
+    println!(
+        "  State file: {}",
+        wallet_state_path(project_root).display()
+    );
+    Ok(())
 }
 
 pub(crate) struct WalletRuntimeContext {
@@ -68,92 +143,21 @@ pub(crate) fn load_wallet_runtime(project: &Project) -> DynResult<WalletRuntimeC
     })
 }
 
-/// The sequencer address the wallet will talk to. LEZ up to v0.2.3 keeps it
-/// at the top level (`"sequencer_addr": "…"`); from v0.2.4 the wallet takes a
-/// list and elects a leader (`"sequencers": [{"sequencer_addr": "…"}]`). Read
-/// both, so reachability probes and hints follow the wallet's real target
-/// instead of silently falling back to the `[localnet]` port.
-///
-/// The nested list wins when it names an address: the v0.2.4 wallet does not
-/// read a top-level `sequencer_addr` at all, so a stray (or empty) flat key
-/// next to a `sequencers` list must not shadow it.
-///
-/// Scaffold assumes a single-entry `sequencers` list, as a localnet has one
-/// sequencer. With several entries the first address is used, which need not
-/// be the leader the wallet elects, so a probe can find it reachable while the
-/// elected leader is down.
-pub(crate) fn wallet_config_sequencer_addr(wallet_config: &Value) -> Option<String> {
-    fn non_empty(addr: Option<&str>) -> Option<String> {
-        addr.map(str::trim)
-            .filter(|addr| !addr.is_empty())
-            .map(str::to_string)
-    }
-    let nested = wallet_config
-        .get("sequencers")
-        .and_then(Value::as_array)
-        .and_then(|entries| {
-            entries
-                .iter()
-                .find_map(|entry| non_empty(entry.get("sequencer_addr").and_then(Value::as_str)))
-        });
-    nested.or_else(|| non_empty(wallet_config.get("sequencer_addr").and_then(Value::as_str)))
-}
+pub(crate) use crate::lez::wallet_config_sequencer_addr;
 
 fn read_wallet_config(wallet_home: &Path) -> DynResult<(PathBuf, Value)> {
-    let primary = wallet_home.join(WALLET_CONFIG_PRIMARY);
-    let fallback = wallet_home.join(WALLET_CONFIG_FALLBACK);
-
-    let path = if primary.exists() {
-        primary
-    } else if fallback.exists() {
-        // Legacy: older `setup` runs wrote "config.json" instead of
-        // "wallet_config.json". Re-run `logos-scaffold setup` to migrate.
-        eprintln!(
-            "warning: found legacy wallet config '{}'; \
-             re-run `logos-scaffold setup` to migrate to '{}'.",
-            WALLET_CONFIG_FALLBACK, WALLET_CONFIG_PRIMARY,
+    let path = wallet_home.join(WALLET_CONFIG_FILE);
+    if !path.exists() {
+        bail!(
+            "missing wallet config at '{}'. Run `logos-scaffold setup`.",
+            path.display()
         );
-        fallback
-    } else {
-        return Err(anyhow::anyhow!(
-            "missing wallet config at \'{}\'. Run `logos-scaffold setup`.",
-            wallet_home.join(WALLET_CONFIG_PRIMARY).display()
-        ));
-    };
-
+    }
     let text = fs::read_to_string(&path)
         .with_context(|| format!("failed to read wallet config at {}", path.display()))?;
     let value = serde_json::from_str::<Value>(&text)
         .with_context(|| format!("failed to parse wallet config JSON at {}", path.display()))?;
-
     Ok((path, value))
-}
-
-pub(crate) fn first_public_wallet_address(wallet_home: &Path) -> DynResult<Option<String>> {
-    let (_, wallet_config) = read_wallet_config(wallet_home)?;
-    let Some(accounts) = wallet_config
-        .get("initial_accounts")
-        .and_then(Value::as_array)
-    else {
-        return Ok(None);
-    };
-
-    for account in accounts {
-        let Some(account_id) = account
-            .get("Public")
-            .and_then(|public| public.get("account_id"))
-            .and_then(Value::as_str)
-        else {
-            continue;
-        };
-
-        let candidate = format!("Public/{account_id}");
-        if let Ok(normalized) = normalize_address_ref(&candidate) {
-            return Ok(Some(normalized));
-        }
-    }
-
-    Ok(None)
 }
 
 /// Extract the first `Public/<base58-account-id>` account from wallet
@@ -221,11 +225,11 @@ pub(crate) fn write_default_wallet_address(
     Ok(normalized_address)
 }
 
+/// The project wallet's storage password: `LOGOS_SCAFFOLD_WALLET_PASSWORD`,
+/// else empty — a local dev wallet, whose storage LEZ then leaves
+/// unencrypted so the template's runners open it without a prompt.
 pub(crate) fn wallet_password() -> String {
-    match env::var("LOGOS_SCAFFOLD_WALLET_PASSWORD") {
-        Ok(password) if !password.trim().is_empty() => password,
-        _ => DEFAULT_WALLET_PASSWORD.to_string(),
-    }
+    env::var("LOGOS_SCAFFOLD_WALLET_PASSWORD").unwrap_or_default()
 }
 
 pub(crate) fn read_default_wallet_address(project_root: &Path) -> DynResult<Option<String>> {
@@ -506,23 +510,6 @@ fn contains_on_port_boundary(haystack: &str, needle: &str) -> bool {
     false
 }
 
-pub(crate) fn is_uninitialized_account_output(text: &str) -> bool {
-    text.to_lowercase().contains("account is uninitialized")
-}
-
-pub(crate) fn is_already_initialized_failure(text: &str) -> bool {
-    let lower = text.to_lowercase();
-    [
-        "already initialized",
-        "account must be uninitialized",
-        "account is already initialized",
-        "cannot claim an initialized account",
-        "only uninitialized accounts can be initialized",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
-}
-
 pub(crate) fn is_confirmation_timeout_failure(text: &str) -> bool {
     text.to_lowercase()
         .contains("transaction not found in preconfigured amount of blocks")
@@ -551,87 +538,15 @@ pub(crate) fn summarize_command_failure(stdout: &str, stderr: &str) -> String {
 }
 
 pub(crate) fn extract_tx_identifier(stdout: &str, stderr: &str) -> Option<String> {
-    let combined = format!("{stdout}\n{stderr}");
-
-    if let Some(hex_hash) = extract_tx_hash_from_hash_type_bytes(&combined) {
-        return Some(hex_hash);
-    }
-
-    for raw_line in combined.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-
-        if let Some(rest) = line.split("tx_hash=").nth(1) {
-            return Some(rest.trim().to_string());
-        }
-        if line.contains("tx_hash:") {
-            return Some(line.to_string());
-        }
-        if line.contains("\"tx_hash\"") {
-            return Some(line.to_string());
-        }
-    }
-
-    None
-}
-
-fn extract_tx_hash_from_hash_type_bytes(text: &str) -> Option<String> {
-    let mut offset = 0;
-    while let Some(found) = text[offset..].find("tx_hash:") {
-        let field_start = offset + found + "tx_hash:".len();
-        let after_field = &text[field_start..];
-        let after_whitespace = after_field.trim_start();
-
-        // Only parse HashType byte-array output. `tx_hash=<id>` is handled by fallback parsing.
-        if !after_whitespace.starts_with("HashType(") {
-            offset = field_start;
-            continue;
-        }
-
-        let after_hash_type = &after_whitespace["HashType(".len()..];
-        let Some(open_bracket) = after_hash_type.find('[') else {
-            offset = field_start;
-            continue;
-        };
-
-        if !after_hash_type[..open_bracket].trim().is_empty() {
-            offset = field_start;
-            continue;
-        }
-
-        let after_open = &after_hash_type[open_bracket + 1..];
-        let Some(close_bracket) = after_open.find(']') else {
-            offset = field_start;
-            continue;
-        };
-        let inside = &after_open[..close_bracket];
-
-        let mut bytes = Vec::new();
-        let mut parse_failed = false;
-        for chunk in inside.split(|ch: char| ch == ',' || ch.is_whitespace()) {
-            if chunk.is_empty() {
-                continue;
-            }
-            match chunk.parse::<u8>() {
-                Ok(value) => bytes.push(value),
-                Err(_) => {
-                    parse_failed = true;
-                    break;
-                }
-            }
-        }
-
-        if parse_failed || bytes.is_empty() {
-            offset = field_start;
-            continue;
-        }
-
-        return Some(format!("0x{}", crate::hex(&bytes)));
-    }
-
-    None
+    // The LEZ wallet prints `Transaction hash is <hex>` once a transaction is
+    // submitted; `tx_hash=<id>` is the form scripts and stubs use.
+    format!("{stdout}\n{stderr}").lines().find_map(|line| {
+        let line = line.trim();
+        line.strip_prefix("Transaction hash is ")
+            .or_else(|| line.split("tx_hash=").nth(1))
+            .map(|rest| rest.trim().to_string())
+            .filter(|id| !id.is_empty())
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -745,24 +660,20 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        extract_tx_identifier, first_public_address_in_listing, first_public_wallet_address,
-        is_already_initialized_failure, is_uninitialized_account_output, normalize_address_ref,
+        extract_tx_identifier, first_public_address_in_listing, normalize_address_ref,
         read_default_wallet_address, resolve_wallet_address, set_wallet_home_env,
-        wallet_state_path, write_default_wallet_address, WALLET_CONFIG_PRIMARY,
+        wallet_state_path, write_default_wallet_address,
     };
     use crate::commands::test_support::drain_http_request;
-    use crate::constants::WALLET_HOME_ENV_VARS;
+    use crate::constants::WALLET_HOME_ENV;
 
     use super::wallet_config_sequencer_addr;
     use super::{sequencer_connectivity_failure, sequencer_connectivity_failure_with_probe};
 
-    /// LEZ v0.2.4 nests the address under `sequencers`; reading only the
-    /// top-level key made every probe and hint fall back to
-    /// `127.0.0.1:<[localnet] port>`, whatever the wallet actually targets.
     #[test]
-    fn sequencer_addr_read_from_nested_v024_config() {
+    fn sequencer_addr_read_from_the_wallet_config() {
         let cfg = serde_json::json!({
-            "sequencers": [{ "sequencer_addr": "http://10.255.255.1:3040 " }],
+            "sequencer": { "sequencer_addr": "http://10.255.255.1:3040 " },
             "seq_poll_timeout": "30s"
         });
         assert_eq!(
@@ -792,40 +703,9 @@ mod tests {
     }
 
     #[test]
-    fn sequencer_addr_read_from_flat_legacy_config() {
-        let cfg = serde_json::json!({ "sequencer_addr": "http://127.0.0.1:4040" });
-        assert_eq!(
-            wallet_config_sequencer_addr(&cfg).as_deref(),
-            Some("http://127.0.0.1:4040")
-        );
-    }
-
-    /// An empty or stale top-level key next to a `sequencers` list must not
-    /// hide the nested address: the v0.2.4 wallet ignores the flat key.
-    #[test]
-    fn sequencer_addr_nested_wins_over_flat_key() {
-        let empty_flat = serde_json::json!({
-            "sequencer_addr": "",
-            "sequencers": [{ "sequencer_addr": "http://127.0.0.1:3999" }]
-        });
-        assert_eq!(
-            wallet_config_sequencer_addr(&empty_flat).as_deref(),
-            Some("http://127.0.0.1:3999")
-        );
-        let stale_flat = serde_json::json!({
-            "sequencer_addr": "http://127.0.0.1:3040",
-            "sequencers": [{ "sequencer_addr": "http://10.255.255.1:3040" }]
-        });
-        assert_eq!(
-            wallet_config_sequencer_addr(&stale_flat).as_deref(),
-            Some("http://10.255.255.1:3040")
-        );
-    }
-
-    #[test]
     fn sequencer_addr_absent_when_config_names_none() {
         assert_eq!(wallet_config_sequencer_addr(&serde_json::json!({})), None);
-        let empty = serde_json::json!({ "sequencers": [] });
+        let empty = serde_json::json!({ "sequencer": { "sequencer_addr": "" } });
         assert_eq!(wallet_config_sequencer_addr(&empty), None);
     }
 
@@ -1157,46 +1037,6 @@ mod tests {
     }
 
     #[test]
-    fn first_public_wallet_address_parses_wallet_config() {
-        let temp = tempdir().expect("tempdir");
-        let wallet_home = temp.path().join(".scaffold/wallet");
-        fs::create_dir_all(&wallet_home).expect("mkdir wallet home");
-        fs::write(
-            wallet_home.join(WALLET_CONFIG_PRIMARY),
-            r#"{
-  "initial_accounts": [
-    { "Private": { "account_id": "2ECgkFTaXzwjJBXR7ZKmXYQtpHbvTTHK9Auma4NL9AUo" } },
-    { "Public": { "account_id": "6iArKUXxhUJqS7kCaPNhwMWt3ro71PDyBj7jwAyE2VQV" } }
-  ]
-}"#,
-        )
-        .expect("write wallet config");
-
-        let value = first_public_wallet_address(&wallet_home).expect("first public");
-        let expected = format!("Public/{ACCOUNT_ID}");
-        assert_eq!(value.as_deref(), Some(expected.as_str()));
-    }
-
-    #[test]
-    fn first_public_wallet_address_returns_none_without_public_accounts() {
-        let temp = tempdir().expect("tempdir");
-        let wallet_home = temp.path().join(".scaffold/wallet");
-        fs::create_dir_all(&wallet_home).expect("mkdir wallet home");
-        fs::write(
-            wallet_home.join(WALLET_CONFIG_PRIMARY),
-            r#"{
-  "initial_accounts": [
-    { "Private": { "account_id": "2ECgkFTaXzwjJBXR7ZKmXYQtpHbvTTHK9Auma4NL9AUo" } }
-  ]
-}"#,
-        )
-        .expect("write wallet config");
-
-        let value = first_public_wallet_address(&wallet_home).expect("first public");
-        assert!(value.is_none());
-    }
-
-    #[test]
     fn set_wallet_home_env_sets_every_wallet_home_var() {
         let mut command = std::process::Command::new("true");
         set_wallet_home_env(&mut command, "/project/.scaffold/wallet");
@@ -1205,13 +1045,11 @@ mod tests {
             .get_envs()
             .map(|(k, v)| (k.to_os_string(), v.map(|v| v.to_os_string())))
             .collect();
-        for name in WALLET_HOME_ENV_VARS {
-            assert_eq!(
-                envs.get(std::ffi::OsStr::new(name)),
-                Some(&Some("/project/.scaffold/wallet".into())),
-                "missing wallet home env var {name}"
-            );
-        }
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new(WALLET_HOME_ENV)),
+            Some(&Some("/project/.scaffold/wallet".into())),
+            "missing wallet home env var"
+        );
     }
 
     #[test]
@@ -1354,77 +1192,15 @@ mod tests {
         assert_eq!(tx.as_deref(), Some("abc123"));
     }
 
+    /// What the LEZ v0.4 wallet prints after `auth-transfer send`.
     #[test]
-    fn extract_tx_identifier_parses_multiline_hash_type_bytes() {
-        let stdout = r#"Results of tx send are SendTxResponse {
-    status: "Transaction submitted",
-    tx_hash: HashType(
-        [
-            236,
-            137,
-            145,
-            194,
-            178,
-            199,
-            58,
-            69,
-            16,
-            104,
-            166,
-            225,
-            54,
-            199,
-            203,
-            126,
-            43,
-            174,
-            145,
-            105,
-            245,
-            52,
-            177,
-            88,
-            177,
-            57,
-            121,
-            80,
-            47,
-            206,
-            87,
-            13,
-        ],
-    ),
-}"#;
-
-        let tx = extract_tx_identifier(stdout, "");
+    fn extract_tx_identifier_reads_the_wallets_transaction_hash_line() {
+        let stdout = "Transaction hash is 2d7d17a1\nTransaction is included in block 5\n";
         assert_eq!(
-            tx.as_deref(),
-            Some("0xec8991c2b2c73a451068a6e136c7cb7e2bae9169f534b158b13979502fce570d")
+            extract_tx_identifier(stdout, "").as_deref(),
+            Some("2d7d17a1")
         );
-    }
-
-    #[test]
-    fn extract_tx_identifier_prefers_plain_tx_hash_over_unrelated_byte_array() {
-        let stdout = r#"
-status: ok
-tx_hash=plain-id-123
-debug payload: [1, 2, 3]
-"#;
-
-        let tx = extract_tx_identifier(stdout, "");
-        assert_eq!(tx.as_deref(), Some("plain-id-123"));
-    }
-
-    #[test]
-    fn extract_tx_identifier_does_not_parse_bytes_without_hash_type_marker() {
-        let stdout = r#"
-status: pending
-tx_hash: plain-id-789
-details: [1, 2, 3]
-"#;
-
-        let tx = extract_tx_identifier(stdout, "");
-        assert_eq!(tx.as_deref(), Some("tx_hash: plain-id-789"));
+        assert_eq!(extract_tx_identifier("nothing here", ""), None);
     }
 
     #[test]
@@ -1482,17 +1258,5 @@ details: [1, 2, 3]
              generic missing-result branch; got: {err_msg}"
         );
         handle.join().expect("server thread");
-    }
-
-    #[test]
-    fn detects_uninitialized_account_output() {
-        let combined = "some output\nAccount is Uninitialized\nmore output";
-        assert!(is_uninitialized_account_output(combined));
-    }
-
-    #[test]
-    fn detects_already_initialized_failure_output() {
-        let combined = "Error: Account must be uninitialized";
-        assert!(is_already_initialized_failure(combined));
     }
 }

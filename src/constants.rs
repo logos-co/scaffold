@@ -3,7 +3,7 @@ pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Bumped when the file's section/field shape changes in a way that requires
 /// a one-shot migration through `init`. Parsers reject any other value with
 /// a targeted error pointing at `init`.
-pub(crate) const SCAFFOLD_TOML_SCHEMA_VERSION: &str = "0.2.0";
+pub(crate) const SCAFFOLD_TOML_SCHEMA_VERSION: &str = "0.3.0";
 /// Default `source` for `[repos.lez]`. Single field — `url` was dropped in
 /// the 0.2.0 schema after audit confirmed `LEZ_URL == lez.source` in every
 /// production code path.
@@ -25,99 +25,24 @@ pub(crate) struct GitRef {
 // `commands/doctor.rs` enforces this at runtime — re-run `doctor` after
 // bumping either pin.
 pub(crate) const DEFAULT_LEZ: GitRef = GitRef {
-    sha: "47eba256479f6f785acbd138834340703cd03401",
-    tag: "v0.2.4",
+    sha: "347821138182b9daf09b5a8472ef003d959f51b2",
+    tag: "v0.4.1",
 };
 pub(crate) const DEFAULT_SPEL: GitRef = GitRef {
-    sha: "4107dcb14ec0eb64e9e80a9691a3df0b9acd3c2b",
-    tag: "v0.7.0",
+    sha: "2258072f167dbde78ce0d5566bcc5b06ed8b4675",
+    tag: "v0.8.1",
 };
 
-/// `logos-blockchain-circuits` GitHub release version that contains the
-/// proving/verification keys and witness generators every
-/// `logos-blockchain-{pol,poc,poq,zksign}` build script reads at compile time
-/// via `logos-blockchain-circuits-utils::circuits_dir()`.
-///
-/// A mismatched circuits release silently produces incompatible verifier
-/// keys, so bump this in lock-step with `DEFAULT_LEZ` (match the
-/// `circuitsVersion` its `flake.lock` resolves to).
-///
-/// Default for `[circuits].version`. Materialised on demand into the
-/// project's `[circuits].install_dir` (default `.scaffold/circuits`) by
-/// `circuits::ensure_circuits_for_project`. Override by setting
-/// `LOGOS_BLOCKCHAIN_CIRCUITS` to a populated checkout; the env var
-/// short-circuits the download.
-pub(crate) const DEFAULT_CIRCUITS_VERSION: &str = "0.4.2";
-pub(crate) const LOGOS_BLOCKCHAIN_CIRCUITS_ENV: &str = "LOGOS_BLOCKCHAIN_CIRCUITS";
-pub(crate) const CIRCUITS_RELEASE_BASE_URL: &str =
-    "https://github.com/logos-blockchain/logos-blockchain-circuits/releases/download";
-
-/// A default-template guest that tail-calls another guest by a program id
-/// hardcoded in its source.
-pub(crate) struct TailCallTarget {
-    /// Calling guest, under `methods/guest/src/bin/`.
-    pub(crate) caller_file: &'static str,
-    /// The `&str` const in the caller holding the callee's id, as hex.
-    pub(crate) const_name: &'static str,
-    /// The callee guest program.
-    pub(crate) callee: &'static str,
-    /// The callee's id from a deterministic (`[build].guest = "docker"`)
-    /// build at the pinned LEZ. `new` writes it so the default build usually
-    /// needs no rebuild; `build` replaces it whenever the built callee differs.
-    /// Only a best-effort snapshot: the template's guest has no `Cargo.lock`,
-    /// so the container resolves dependencies from crates.io at build time and
-    /// the id moves whenever a dependency publishes a new version (#315). The
-    /// guest-reproducibility workflow warns when it has drifted.
-    pub(crate) docker_program_id: &'static str,
-}
-
-pub(crate) const TAIL_CALL_TARGETS: &[TailCallTarget] = &[
-    TailCallTarget {
-        caller_file: "simple_tail_call.rs",
-        const_name: "HELLO_WORLD_PROGRAM_ID_HEX",
-        callee: "hello_world",
-        docker_program_id: "5e2e8756307d9bfd79b2c9bcbd00039d28ba3bcec4cc241ae28bcb8e203d7f70",
-    },
-    TailCallTarget {
-        caller_file: "tail_call_with_pda.rs",
-        const_name: "HELLO_WORLD_WITH_AUTHORIZATION_PROGRAM_ID_HEX",
-        callee: "hello_world_with_authorization",
-        docker_program_id: "5445207090a8dd29aa429956c3f9dd0fe631679d53f9b6036c0e330941c05a4a",
-    },
-];
-pub(crate) const DEFAULT_WALLET_PASSWORD: &str = "logos-scaffold-v0";
-/// Env vars naming the wallet home directory for wallet subprocesses. LEZ
-/// v0.2.0 renamed the variable to `LEE_WALLET_HOME_DIR`; earlier pins read
-/// `NSSA_WALLET_HOME_DIR`. Scaffold sets both on every wallet invocation that
-/// touches the wallet home, so the binary from either pin targets the project
-/// wallet — a v0.2.0 wallet that only sees the old name silently falls back to
-/// `~/.lee/wallet` (scaffold#240). `doctor`'s `wallet --version` probe is the
-/// one deliberate exception: it reads no wallet state.
-///
-/// Every name is set to the *same* path, so the order of this list is not
-/// significant. If a future pin ever reads two of these with different
-/// meanings, that stops being true and the callers of
-/// [`crate::commands::wallet_support::set_wallet_home_env`] need revisiting.
-/// When upstream renames the variable again: add the new name, keep the old
-/// one, never swap.
-pub(crate) const WALLET_HOME_ENV_VARS: &[&str] = &["NSSA_WALLET_HOME_DIR", "LEE_WALLET_HOME_DIR"];
-pub(crate) const WALLET_CONFIG_REL_PATH: &str = "wallet/configs/debug/wallet_config.json";
-pub(crate) const WALLET_CONFIG_NESTED_REL_PATH: &str =
-    "lez/wallet/configs/debug/wallet_config.json";
-pub(crate) const WALLET_CONFIG_REL_PATHS: &[&str] =
-    &[WALLET_CONFIG_NESTED_REL_PATH, WALLET_CONFIG_REL_PATH];
+/// Env var naming the wallet home directory for wallet subprocesses. Without
+/// it the LEZ wallet falls back to `~/.lee/wallet`, so scaffold sets it on
+/// every wallet invocation that touches wallet state.
+pub(crate) const WALLET_HOME_ENV: &str = "LEE_WALLET_HOME_DIR";
+/// Env var the LEZ wallet reads its storage password from instead of
+/// prompting (an empty value means unencrypted storage).
+pub(crate) const WALLET_PASSWORD_ENV: &str = "LEE_WALLET_PASSWORD";
 pub(crate) const WALLET_BIN_REL_PATH: &str = "target/release/wallet";
 pub(crate) const FRAMEWORK_KIND_DEFAULT: &str = "default";
-/// `framework.kind` of projects made with the removed `lez-framework` template
-/// (scaffold ≤ 0.4.0). Kept so those projects still build through scaffold's
-/// own IDL/client pipeline. Nothing creates this kind any more: `new
-/// --template lez-framework` is a deprecated alias that writes
-/// `FRAMEWORK_KIND_SPEL` ("spel").
-pub(crate) const FRAMEWORK_KIND_LEZ_FRAMEWORK: &str = "lez-framework";
 pub(crate) const FRAMEWORK_KIND_SPEL: &str = "spel";
-pub(crate) const DEFAULT_FRAMEWORK_VERSION: &str = "0.1.0";
-pub(crate) const DEFAULT_FRAMEWORK_IDL_SPEC: &str = "lssa-idl/0.1.0";
-pub(crate) const DEFAULT_FRAMEWORK_IDL_PATH: &str = "idl";
 pub(crate) const SEQUENCER_BIN_REL_PATH: &str = "target/release/sequencer_service";
 /// Project-relative directory holding the Risc0 guest crate (`methods/Cargo.toml`,
 /// `methods/guest/...`). Shared between the build side (`build_methods_guests`),
@@ -158,16 +83,7 @@ pub(crate) const DEFAULT_RISC0_DOCKER_TAG: &str = "r0.1.97.0";
 /// the same directory, and so a mode switch can clear one without touching the
 /// other. Also a `deploy`-side search root — see `GUEST_BIN_SEARCH_ROOTS`.
 pub(crate) const GUEST_DOCKER_TARGET_DIR: &str = "target/riscv-guest-docker";
-pub(crate) const SEQUENCER_CONFIG_REL_PATH: &str =
-    "sequencer/service/configs/debug/sequencer_config.json";
-pub(crate) const SEQUENCER_CONFIG_NESTED_REL_PATH: &str =
-    "lez/sequencer/service/configs/debug/sequencer_config.json";
-pub(crate) const SEQUENCER_CONFIG_REL_PATHS: &[&str] =
-    &[SEQUENCER_CONFIG_NESTED_REL_PATH, SEQUENCER_CONFIG_REL_PATH];
 pub(crate) const SPEL_BIN_REL_PATH: &str = "target/release/spel";
-/// FFI/client code generator. A separate binary from `spel` — there is no
-/// `spel ffi-gen` subcommand; the scaffolded Makefile shells out to this.
-pub(crate) const SPEL_CLIENT_GEN_BIN_REL_PATH: &str = "target/release/spel-client-gen";
 /// Default seconds to wait for the sequencer to become ready when `lgs run`
 /// has to start localnet itself. Cold first runs (fresh repo clone, cold
 /// nix/cargo caches) routinely overshoot the previous 20s ceiling. Override
@@ -177,10 +93,10 @@ pub(crate) const DEFAULT_RUN_LOCALNET_TIMEOUT_SEC: u64 = 120;
 /// hence `BASECAMP_ATTR = "app"`.
 pub(crate) const BASECAMP_SOURCE: &str = "https://github.com/logos-co/logos-basecamp.git";
 pub(crate) const BASECAMP_ATTR: &str = "app";
-/// Basecamp commit pin — `logos-basecamp` tag `0.3.0`, the only basecamp
-/// release scaffold supports (ADR "Scaffold Supports One Basecamp Release").
+/// Basecamp commit pin — `logos-basecamp` tag `0.4.2`, the only basecamp
+/// release scaffold supports (ADR "Scaffold Supports One Release Stack").
 /// Projects can override via `[repos.basecamp].pin` in `scaffold.toml`, but
-/// scaffold's launcher, bundled-module and env-var knowledge is 0.3.0's.
+/// scaffold's launcher, bundled-module and env-var knowledge is 0.4.2's.
 ///
 /// Bumping this pin is never a one-line change: the basecamp release locks a
 /// `logos-package-manager` rev, and scaffold's `lgpm` CLI must match it (see
@@ -188,11 +104,17 @@ pub(crate) const BASECAMP_ATTR: &str = "app";
 /// scan what `lgpm` installed. Companion pins in [`BASECAMP_DEPENDENCIES`] and
 /// the bundled-module list in [`BASECAMP_PREINSTALLED_MODULES`] are derived
 /// from the release too. ADR "Basecamp Pin Bumps Move as a Set" records the
-/// rule. The pins this one replaced are kept in [`RETIRED_BASECAMP_PIN_SETS`]
-/// so `basecamp setup` can move projects off them.
-pub(crate) const DEFAULT_BASECAMP_PIN: &str = "bbe5da0e038ef19095690f4164a8ddaab0915821";
+/// rule. Projects on an older pin set move to this one through `init` (the
+/// `scaffold.toml` schema migration re-pins the whole stack).
+pub(crate) const DEFAULT_BASECAMP_PIN: &str = "12e35064e0342d8be94341efe8768a4fcddb9f19";
 /// The release tag [`DEFAULT_BASECAMP_PIN`] points at, for user-facing text.
-pub(crate) const DEFAULT_BASECAMP_RELEASE: &str = "0.3.0";
+pub(crate) const DEFAULT_BASECAMP_RELEASE: &str = "0.4.2";
+/// The `logos-module-builder` release whose SDK set matches
+/// [`DEFAULT_BASECAMP_PIN`]: basecamp 0.4.2 links `logos-protocol`
+/// `9d59f5de` and `logos-cpp-sdk` `05e14426`, which is the set module-builder
+/// `0.4.0` builds against (its cpp-sdk `3bf5365c` differs only by a reverted
+/// change). Named in hints and docs as the tooling to build modules with.
+pub(crate) const DEFAULT_MODULE_BUILDER_RELEASE: &str = "0.4.0";
 pub(crate) const BASECAMP_PROFILE_ALICE: &str = "alice";
 pub(crate) const BASECAMP_PROFILE_BOB: &str = "bob";
 /// Relative path (under the project root) to the per-profile XDG tree root.
@@ -269,8 +191,10 @@ pub(crate) const BASECAMP_PORTABLE_ATTRS: &[&str] =
 /// byte-identical, so a bump on either side must move this too.
 ///
 /// This rev also validates `.lgx` structure and Merkle content hashes on
-/// install (the CLI's default signature policy is `warn`, which still runs
-/// package validation — only `--allow-unsigned` disables it). Packages built
+/// install under every signature policy (`--allow-unsigned` relaxes only the
+/// signature requirement), re-checks the extracted tree before swapping it in,
+/// and writes the `manifest.json` basecamp re-hashes the installed files
+/// against before it loads them. Packages built
 /// by `logos-module-builder` 0.2.x and later / `nix-bundle-lgx` carry those
 /// hashes; tutorial-era packages do not and are rejected with
 /// `Missing content hashes in manifest`. An *older* `lgpm` in turn rejects
@@ -279,7 +203,7 @@ pub(crate) const BASECAMP_PORTABLE_ATTRS: &[&str] =
 /// both failures into targeted hints rather than silently disabling
 /// validation.
 pub(crate) const LGPM_SOURCE: &str = "github:logos-co/logos-package-manager";
-pub(crate) const DEFAULT_LGPM_PIN: &str = "d3af2972f51d9c542537d80d60ad8d20282ddcd1";
+pub(crate) const DEFAULT_LGPM_PIN: &str = "88fd48e985fb566b2dfd50b1a5b69b3264a7125e";
 /// Dev stack (accepts `<host>-dev` `.lgx` variants).
 pub(crate) const LGPM_ATTR: &str = "cli";
 /// Portable stack (accepts bare `<host>` `.lgx` variants).
@@ -302,20 +226,20 @@ pub(crate) const LGPM_ATTR_PORTABLE: &str = "cli-portable";
 /// scaffold can derive this table from basecamp's own manifest rather than
 /// carrying an opinion.
 pub(crate) const BASECAMP_DEPENDENCIES: &[(&str, &str)] = &[
-    // `logos-delivery-module` `f8ad93e9…` (2026-09-22, `master`).
+    // `logos-delivery-module` tag `v0.4.0-rc.4` (`ad7a5c31…`, 2026-11-30).
     //
     // Three constraints pick this rev. It must expose `packages.<sys>.lgx` (the
     // resolver's contract); its `.lgx` must carry the Merkle content hashes
-    // that the `lgpm` rev in [`DEFAULT_LGPM_PIN`] validates on install; and it
-    // must be built against the same `logos-protocol` / `logos-cpp-sdk` basecamp
-    // 0.3.0 links, or basecamp refuses its calls at runtime. This is the newest
-    // commit built with `logos-module-builder` tag `0.3.0`, whose SDK set is
-    // exactly basecamp 0.3.0's (later commits move to module-builder 0.3.1,
-    // already past basecamp). Its `liblogos_rln_module` dependency is declared
-    // under `optional_dependencies`, so basecamp loads it without RLN; the
-    // `v0.3.0-rc.1` tag makes RLN a hard dependency and is not usable here.
-    // The pin it replaced (`v0.2.0`, `3258cdb0…`, module-builder 0.2.5) is in
-    // [`RETIRED_DEPENDENCY_FLAKES`].
+    // that the `lgpm` rev in [`DEFAULT_LGPM_PIN`] validates on install; and
+    // basecamp must load it with nothing but what it bundles. Every release
+    // from `v0.4.0-rc.5` through `v0.4.2` (the latest) fails the last one: it
+    // makes `rln_module` a required dependency, and basecamp ships no RLN
+    // module (its own dependency chain pulls in `rln_lez_module` and
+    // `membership_allocation_client_module`). `rc.4` still lists `rln_module`
+    // under `optional_dependencies`. It is built with `logos-module-builder`
+    // 0.3.1 (protocol `8bbc027c`), older than basecamp's own SDK set; basecamp
+    // 0.4.2 bundles modules built on that protocol rev and older, so the wire
+    // format is compatible.
     //
     // Per-project overrides in `[modules.<name>]` take precedence, and
     // `basecamp modules` auto-discovery prefers any matching input found in the
@@ -323,11 +247,11 @@ pub(crate) const BASECAMP_DEPENDENCIES: &[(&str, &str)] = &[
     // always wins).
     (
         "delivery_module",
-        "github:logos-co/logos-delivery-module/f8ad93e9dad006641c5b26e2626fc43b2756853c#lgx",
+        "github:logos-co/logos-delivery-module/ad7a5c3164d772bff28db1dcd1e104fb76e41bfd#lgx",
     ),
-    // Additional companions (storage_module, etc.) added on demand as real
-    // projects declare them. Keeping the starter set small avoids surprising
-    // users with unnecessary companion builds.
+    // Additional companions added on demand as real projects declare them
+    // (`storage_module` is bundled since basecamp 0.4.0). Keeping the starter
+    // set small avoids surprising users with unnecessary companion builds.
 ];
 
 /// Modules basecamp ships itself. These must NEVER be captured as dependencies
@@ -337,77 +261,22 @@ pub(crate) const BASECAMP_DEPENDENCIES: &[(&str, &str)] = &[
 /// Basecamp installs these at *build* time into `$out/modules` and
 /// `$out/plugins` next to the binary and reads them from there, so they never
 /// appear in a profile's `modules/`. The names are the `metadata.json` `name`
-/// of each bundled package, not the repo or flake name. In 0.3.0 `main_ui` is
-/// no longer a package — the shell is part of the app — and `modules_state`
-/// (the module lifecycle registry) joined the set.
+/// of each bundled package, not the repo or flake name. 0.3.0 folded `main_ui`
+/// into the app and added `modules_state` (the module lifecycle registry);
+/// 0.4.0 added `intents_module` (the intent broker basecamp presents),
+/// `app_manager_ui` (the App Manager split out of the Package Manager UI) and
+/// `storage_module` (the storage node the package downloader asks for).
 ///
 /// Kept in sync manually with the release's `installedDev` list in
 /// `<basecamp>/flake.nix`. When bumping [`DEFAULT_BASECAMP_PIN`], diff that
 /// list and confirm against the built `$out/modules` + `$out/plugins`.
 pub(crate) const BASECAMP_PREINSTALLED_MODULES: &[&str] = &[
+    "app_manager_ui",
     "capability_module",
+    "intents_module",
     "modules_state",
     "package_downloader",
     "package_manager",
     "package_manager_ui",
-];
-
-/// Module names earlier basecamp releases bundled that are no longer packages
-/// in the release scaffold supports, with why. A project module that still
-/// declares one as a dependency gets a targeted error from `basecamp modules`
-/// (no flake exists to capture) instead of the generic unresolved-dependency
-/// fixes; as an optional dependency it is skipped with a note.
-pub(crate) const RETIRED_PREINSTALLED_MODULES: &[(&str, &str)] = &[
-    (
-        "main_ui",
-        "basecamp 0.3.0 folded the shell UI into the app; it is not a package any more",
-    ),
-    (
-        "counter",
-        "basecamp 0.2.x stopped bundling this example module",
-    ),
-    (
-        "counter_qml",
-        "basecamp 0.2.x stopped bundling this example module",
-    ),
-    (
-        "webview_app",
-        "basecamp 0.2.x stopped bundling this example app",
-    ),
-];
-
-/// Default `(basecamp, lgpm)` pin pairs earlier scaffold releases wrote into
-/// `scaffold.toml` (`new` / `init` / `basecamp setup` persist the literal
-/// default). Scaffold supports only the release in [`DEFAULT_BASECAMP_PIN`],
-/// so `basecamp setup` moves a project still carrying one of these *exact*
-/// pairs to the current pair, and `basecamp doctor` warns until it has. The
-/// match is on revs, not provenance: a deliberate pin to one of these is moved
-/// too. A pair that matches neither side of a retired default is left alone.
-pub(crate) const RETIRED_BASECAMP_PIN_SETS: &[(&str, &str, &str)] = &[
-    // (release label, basecamp pin, lgpm pin)
-    (
-        "0.2.3",
-        "aa237766baf61404e12da86b7303cb41065464c9",
-        "202af6fa0f0f4493bc59c8a609dff9326f78a18d",
-    ),
-    (
-        "v0.1.1",
-        "a746cdbc521f72ee22c5a4856fd17a9802bb9d69",
-        "e5c25989861f4487c3dc8c7b3bc0062bcbc3221f",
-    ),
-];
-
-/// `[modules.<name>].flake` values `basecamp modules` captured from earlier
-/// [`BASECAMP_DEPENDENCIES`] tables. They were written into `scaffold.toml`
-/// verbatim, so a pin bump alone never reaches them; `basecamp setup` rewrites
-/// an entry whose flake is *exactly* one of these to the current default.
-pub(crate) const RETIRED_DEPENDENCY_FLAKES: &[(&str, &str)] = &[
-    (
-        "delivery_module",
-        "github:logos-co/logos-delivery-module/3258cdb0132e37228aa2519e0c01c0e7429a20dd#lgx",
-    ),
-    (
-        "delivery_module",
-        "github:logos-co/logos-delivery-module/1fde1566291fe062b98255003b9166b0261c6081#lgx",
-    ),
+    "storage_module",
 ];

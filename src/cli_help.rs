@@ -39,8 +39,6 @@ pub(crate) const EXAMPLES_BUILD: &str = r"Examples:
   logos-scaffold build ./my-project
   logos-scaffold build idl
   logos-scaffold build idl ./my-project
-  logos-scaffold build client
-  logos-scaffold build client ./my-project
   logos-scaffold build --guest local
 
 Guest build strategy:

@@ -13,7 +13,6 @@ use crate::cli_help::{
 };
 use crate::commands::basecamp::{cmd_basecamp, BasecampAction};
 use crate::commands::build::cmd_build_shortcut;
-use crate::commands::client::cmd_client;
 use crate::commands::completions::cmd_completions;
 use crate::commands::deploy::cmd_deploy;
 use crate::commands::doctor::cmd_doctor;
@@ -50,10 +49,9 @@ static NEW_ABOUT: LazyLock<String> = LazyLock::new(|| {
 
 static RUN_LOCALNET_TIMEOUT_HELP: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "Seconds to wait for the sequencer to become ready when `run` has to \
-         start localnet itself (default: {DEFAULT_RUN_LOCALNET_TIMEOUT_SEC}). \
-         Bump this if a cold first run (fresh clone, cold caches) overshoots \
-         the default."
+        "Seconds the sequencer may go without serving RPC or logging when `run` \
+         has to start localnet itself (default: {DEFAULT_RUN_LOCALNET_TIMEOUT_SEC}). \
+         A restart that is replaying an old chain keeps logging, so it is waited for."
     )
 });
 
@@ -243,20 +241,11 @@ struct NewArgs {
 
 #[derive(Debug, clap::Args)]
 #[command(after_long_help = EXAMPLES_SETUP)]
-struct SetupArgs {
-    /// Download prebuilt binaries instead of compiling from source.
-    /// Falls back to source build if no prebuilt exists for the pinned commit.
-    #[arg(long, default_value_t = false)]
-    prebuilt: bool,
-}
+struct SetupArgs {}
 
 #[derive(Debug, clap::Args)]
 #[command(after_long_help = EXAMPLES_BUILD)]
 struct BuildArgs {
-    /// Download prebuilt binaries instead of compiling from source.
-    /// Falls back to source build if no prebuilt exists for the pinned commit.
-    #[arg(long, default_value_t = false)]
-    prebuilt: bool,
     /// Override [build].guest for this invocation. `docker` (the default)
     /// builds guest programs inside the pinned risc0-guest-builder container
     /// (reproducible program_id, needs Docker and cargo-risczero); `local`
@@ -288,10 +277,8 @@ impl From<GuestBuildModeArg> for GuestBuildMode {
 
 #[derive(Debug, Subcommand)]
 enum BuildSubcommand {
-    #[command(about = "Build IDL files from the current project")]
+    #[command(about = "Regenerate a SPEL project's IDL (`make idl` with the vendored spel)")]
     Idl(BuildSubArgs),
-    #[command(about = "Build client code from IDL files")]
-    Client(BuildSubArgs),
 }
 
 #[derive(Debug, clap::Args)]
@@ -348,7 +335,7 @@ struct RunArgs {
     /// Select a named profile from `[run.profiles.<name>]`
     #[arg(long, value_name = "NAME")]
     profile: Option<String>,
-    /// Wipe rocksdb + wallet, restart sequencer, re-seed default wallet
+    /// Wipe the sequencer home + wallet, restart sequencer, recreate the default wallet
     /// (overrides scaffold.toml). Broader than `lgs localnet reset`: this
     /// re-establishes the documented fresh-project state for the full
     /// deploy cycle.
@@ -367,7 +354,7 @@ struct RunArgs {
     #[arg(long, value_name = "SECS", help = RUN_LOCALNET_TIMEOUT_HELP.as_str())]
     localnet_timeout: Option<u64>,
     /// After the initial run, watch the project for file changes and
-    /// re-run the pipeline (build + idl + deploy + hooks) on each change.
+    /// re-run the pipeline (build + localnet + topup + deploy + hooks) on each change.
     /// Localnet is reused; reset is skipped on re-runs.
     #[arg(long)]
     watch: bool,
@@ -392,16 +379,12 @@ struct TestNodeArgs {
 
 #[derive(Debug, Subcommand)]
 enum TestNodeSubcommand {
-    #[command(
-        about = "Report the LEZ and circuits pins test-node commands will use for this project"
-    )]
+    #[command(about = "Report the LEZ pin test-node commands will use for this project")]
     Pins(TestNodePinsArgs),
-    #[command(
-        about = "Resolve the project's LEZ/circuits pins, build the standalone sequencer for them, and fetch circuits"
-    )]
+    #[command(about = "Resolve the project's LEZ pin and build the standalone sequencer for it")]
     Prepare(TestNodePrepareArgs),
     #[command(
-        about = "Check test-node prerequisites: pins, checkout state, sequencer binary, circuits, platform"
+        about = "Check test-node prerequisites: pins, checkout state, sequencer binary, platform"
     )]
     Doctor(TestNodeDoctorArgs),
     #[command(about = "Start an isolated sequencer test node with its own port, state, and logs")]
@@ -431,7 +414,7 @@ enum TestNodeSubcommand {
     Account(TestNodeAccountArgs),
     #[command(about = "Block-scoped membership-proof reads")]
     Proof(TestNodeProofArgs),
-    #[command(about = "Write account snapshots for later comparison or seeding")]
+    #[command(about = "Write block-consistent account snapshots for later comparison")]
     Snapshot(TestNodeSnapshotArgs),
     #[command(about = "Seed test nodes from caller-provided state snapshots")]
     State(TestNodeStateArgs),
@@ -448,16 +431,6 @@ enum TestNodeStateSubcommand {
     #[command(about = "Identify the exact state snapshot formats the current project pins accept")]
     Schema(TestNodeStateSchemaArgs),
     #[command(
-        about = "Export named public accounts from a node into a state snapshot file",
-        long_about = "Export named public accounts from a running node into an \
-                      lgs-state-snapshot/1 JSON file usable by `state seed`.\n\n\
-                      The pinned sequencer RPC exposes public account balances only (no \
-                      enumeration, no private state). For a complete, full-fidelity state \
-                      snapshot, stop a node with --preserve-work-dir and pass its state \
-                      directory to `state seed` instead."
-    )]
-    Export(TestNodeStateExportArgs),
-    #[command(
         about = "Validate a snapshot and produce a state directory for `test-node start --state`"
     )]
     Seed(TestNodeStateSeedArgs),
@@ -473,27 +446,12 @@ struct TestNodeStateSchemaArgs {
 }
 
 #[derive(Debug, clap::Args)]
-struct TestNodeStateExportArgs {
-    /// Sequencer JSON-RPC URL.
-    #[arg(long, value_name = "URL")]
-    url: String,
-    /// Base58 account ids to export (repeat the flag per account).
-    #[arg(long = "account-id", value_name = "ID", required = true)]
-    account_ids: Vec<String>,
-    /// Output snapshot file (JSON, lgs-state-snapshot/1).
-    #[arg(long, value_name = "PATH")]
-    output: PathBuf,
-    #[arg(long)]
-    json: bool,
-}
-
-#[derive(Debug, clap::Args)]
 struct TestNodeStateSeedArgs {
     /// Project root (default: discover from the current directory).
     #[arg(long, value_name = "DIR")]
     project: Option<PathBuf>,
-    /// Snapshot file (lgs-state-snapshot/1 or lgs-account-snapshot/1) or a
-    /// state directory containing a rocksdb database.
+    /// Snapshot file (lgs-state-snapshot/2) or a stopped node's work
+    /// directory (holding its sequencer home).
     #[arg(long, value_name = "PATH")]
     input: PathBuf,
     /// Output state directory (default: .scaffold/test-nodes/seeds/<id>).
@@ -845,7 +803,8 @@ struct TestNodeStartArgs {
     /// Project root (default: discover from the current directory).
     #[arg(long, value_name = "DIR")]
     project: Option<PathBuf>,
-    /// Pre-seeded state directory (containing a rocksdb database) to start from.
+    /// State directory to start from: `test-node state seed` output, or a
+    /// stopped node's work directory (holding its sequencer home).
     #[arg(long, value_name = "DIR")]
     state: Option<PathBuf>,
     /// RPC port. 0 (the default) picks an unused localhost port.
@@ -920,7 +879,8 @@ struct TestNodeRunArgs {
     /// Project root (default: discover from the current directory).
     #[arg(long, value_name = "DIR")]
     project: Option<PathBuf>,
-    /// Pre-seeded state directory (containing a rocksdb database) to start from.
+    /// State directory to start from: `test-node state seed` output, or a
+    /// stopped node's work directory (holding its sequencer home).
     #[arg(long, value_name = "DIR")]
     state: Option<PathBuf>,
     /// Low-resource CI path: at most one test node at a time (machine-wide).
@@ -955,6 +915,9 @@ enum LocalnetSubcommand {
 
 #[derive(Debug, clap::Args)]
 struct LocalnetStartArgs {
+    /// Give up when the sequencer neither serves RPC nor writes to its log
+    /// for this many seconds. A restart that is still replaying the chain
+    /// keeps logging, so it is waited for however old the chain is.
     #[arg(long, default_value_t = 20)]
     timeout_sec: u64,
 }
@@ -1020,7 +983,7 @@ enum WalletSubcommand {
     #[command(about = "List wallet accounts (same as `wallet account list`)")]
     #[command(after_long_help = EXAMPLES_WALLET_LIST)]
     List(WalletListArgs),
-    #[command(about = "Top up wallet using pinata faucet claim")]
+    #[command(about = "Top up a wallet account from the localnet's funded dev account")]
     #[command(after_long_help = EXAMPLES_WALLET_TOPUP)]
     Topup(WalletTopupArgs),
     #[command(about = "Manage project default wallet")]
@@ -1303,25 +1266,20 @@ pub(crate) fn run(args: Vec<String>) -> DynResult<()> {
             template: args.template,
             cache_root: args.cache_root,
         }),
-        Some(Commands::Setup(args)) => cmd_setup(args.prebuilt),
+        Some(Commands::Setup(SetupArgs {})) => cmd_setup(),
         Some(Commands::Build(args)) => match args.subcommand {
-            // `build idl` / `build client` regenerate artefacts from source
+            // `build idl` regenerates the IDL from source
             // and never compile a guest, so `--guest` has nothing to act on.
             // Rejecting it beats accepting and ignoring it: someone who typed
             // `lgs build --guest docker idl` expecting a deterministic guest
             // would otherwise get a silent local build.
             Some(_) if args.guest.is_some() => bail!(
                 "`--guest` applies to `logos-scaffold build`, which compiles the guest programs. \
-                 `build idl` and `build client` only regenerate IDL/client code from source. \
+                 `build idl` only regenerates the IDL from source. \
                  Run `logos-scaffold build --guest <MODE>` on its own."
             ),
             Some(BuildSubcommand::Idl(sub)) => cmd_idl(sub.project_path.as_deref()),
-            Some(BuildSubcommand::Client(sub)) => cmd_client(sub.project_path.as_deref()),
-            None => cmd_build_shortcut(
-                args.project_path,
-                args.prebuilt,
-                args.guest.map(GuestBuildMode::from),
-            ),
+            None => cmd_build_shortcut(args.project_path, args.guest.map(GuestBuildMode::from)),
         },
         Some(Commands::Deploy(args)) => cmd_deploy(args.program_name, args.program_path, args.json),
         Some(Commands::Localnet(localnet)) => {
@@ -1494,12 +1452,6 @@ pub(crate) fn run(args: Vec<String>) -> DynResult<()> {
                 TestNodeSubcommand::State(state) => match state.command {
                     TestNodeStateSubcommand::Schema(args) => TestNodeAction::StateSchema {
                         project: args.project,
-                        json: args.json,
-                    },
-                    TestNodeStateSubcommand::Export(args) => TestNodeAction::StateExport {
-                        url: args.url,
-                        account_ids: args.account_ids,
-                        output: args.output,
                         json: args.json,
                     },
                     TestNodeStateSubcommand::Seed(args) => TestNodeAction::StateSeed {

@@ -59,23 +59,23 @@ SJ=$(tn start --project "$P" --json); TN_URL=$(echo "$SJ" | jq -r .rpc_url); NOD
 # … scenarios … then: tn stop --node "$NODE" --project "$P"
 ```
 
-At the default pin the three clock accounts are `4Bdcjo…RWNU` (`/LEZ/ClockProgramAccount/0000001`),
-`…RWSs` (`/0000010`) and `…RWkX` (`/0000050`); `clock read --json` lists them in that order by
-base58 id, not by name. `CLOCK` below is the first id, a convenient account that always
-exists.
+At the default pin (LEZ v0.4.1) there is one clock account,
+`CLOCK=4BdcjoXkq786TMWcBGGHqcxeLYMZmn17rL4eM9ZyRWNT` (`/LEZ/ClockProgramAccount/0000000`), a
+convenient account that always exists.
 
 ## TRPC-001 — Read and classify blocks and clock state
 
 ### Expected
 `blocks head`/`range` report each block's real `block_id` and `timestamp` and classify it.
-Genesis is block 1 (`is_genesis: true`). Up to LEZ v0.2.3 it has no transactions; from v0.2.4
-(the default pin) it carries the genesis setup transactions ending in a `clock(0)`
-initialisation, with `has_clock_transaction: false` and `has_user_transactions: false`.
-Post-genesis blocks with no user activity are clock-only: `transaction_count: 1`, and the
-single tx has `is_clock: true` and `kind: "public"`, and the block is `fully_parsed: true`. `blocks wait --after
-N --count K` returns K blocks after N. `clock read` decodes all three clock accounts: the
-first tracks the head, the other two lag behind. `clock wait-stable` returns only after
-consecutive identical samples, or a retryable timeout.
+Genesis is block 1 (`is_genesis: true`, timestamp 0): it carries the chain's setup
+transactions (9 at the default pin), with `has_clock_transaction: false` and
+`has_user_transactions: false`. Every later block ends with two system transactions, the
+fee settlement and the clock tick, so a block with no user activity has
+`transaction_count: 2`, `has_clock_transaction: true`, `has_user_transactions: false`, both
+txs `kind: "public"` (one `is_clock: true`), and `fully_parsed: true`. `blocks wait --after
+N --count K` returns K blocks after N. `clock read` decodes the clock account, whose
+`block_id` tracks the head. `clock wait-stable` returns only after consecutive identical
+samples, or a retryable timeout.
 
 ### Preconditions
 The shared node.
@@ -88,10 +88,10 @@ The shared node.
 
 ### Success criteria
 - Step 1 returns blocks 2 and 3.
-- Step 2: block 1 is genesis (0 transactions before v0.2.4; on v0.2.4 its setup transactions,
-  with both `has_…` flags `false`); blocks 2 and 3 are clock-only with `fully_parsed: true`.
-- Step 3: all three clock accounts decode, the first one's `block_id` is the head's, and the
-  other two are lower.
+- Step 2: block 1 is genesis (its setup transactions, both `has_…` flags `false`); blocks 2
+  and 3 hold the two system transactions only, with `fully_parsed: true`.
+- Step 3: the clock account decodes, with `read_block_id` and its `block_id` equal to the
+  head's.
 - Step 4 returns a stable sample and exits 0.
 
 ### Notes
@@ -122,8 +122,8 @@ The shared node. `echo AAAA > /tmp/bad.b64; base64 -d /tmp/bad.b64 > /tmp/bad.bi
 5. `tn tx submit --url "$TN_URL" --file /tmp/notb64.txt --json; echo "exit=$?"`
 
 ### Success criteria
-- Steps 1 and 2 print the same single object, `rejected` with `phase: stateless` (or
-  `wire_mismatch`), and exit non-zero.
+- Steps 1 and 2 print the same single object, `rejected` with `phase: stateless` (the node
+  answers `Invalid params`), and exit non-zero.
 - Step 3 prints `transport_error`, not `rejected`, and exits non-zero.
 - Step 4 prints one object whose `status` is `rejected` and exits non-zero.
 - Step 5 exits non-zero with `invalid base64 transaction encoding` and prints no JSON.
@@ -131,13 +131,14 @@ The shared node. `echo AAAA > /tmp/bad.b64; base64 -d /tmp/bad.b64 > /tmp/bad.bi
 ## TRPC-003 — Block-scoped account and proof reads, and account snapshots
 
 ### Expected
-`account get` reports `present` (lossless base64 bytes plus decoded balance, nonce, owner and
-data), `missing` or `decode_error`, together with the `block_id` it was read at.
+`account get` reports `present` (lossless base64 bytes plus the decoded native balance,
+nonce and every program's actor state, by program id), `missing` or `decode_error`, together
+with the `block_id` it was read at.
 `account batch-get` reads every account at one block boundary. `--at-block N` pins the read.
 `proof get` distinguishes a missing commitment (`proof: null`), an invalid commitment (a
 local error before any RPC) and transport failure. `snapshot accounts --account-id …
---output PATH` writes a block-consistent `lgs-account-snapshot/1` JSON file that `state seed`
-accepts.
+--output PATH` writes a block-consistent `lgs-account-snapshot/1` JSON file for later
+comparison.
 
 ### Preconditions
 The shared node, and `CLOCK`. `NONE=11111111111111111111111111111111` is an id nobody wrote.
@@ -149,9 +150,10 @@ The shared node, and `CLOCK`. `NONE=11111111111111111111111111111111` is an id n
 4. `tn snapshot accounts --url "$TN_URL" --account-id "$CLOCK" --output /tmp/acc.json --json; jq '.format' /tmp/acc.json`
 
 ### Success criteria
-- Step 1 reports `state: present` with `encoded` bytes, `program_owner`, `balance`, `nonce`,
-  `data` and a `block_id`.
-- Step 2: both entries share one `block_id`, and `$NONE` reads `state: missing`.
+- Step 1 reports `state: present` with `encoded` bytes, `balance`, `nonce`, an
+  `actor_states` map (the clock program's state) and a `block_id`.
+- Step 2 reports one top-level `block_id` for both entries, and `$NONE` reads
+  `state: missing`.
 - Step 3: the first fails locally (`expected 64 hex characters or base58 of 32 bytes`); the
   second returns `proof: null` with a `root`.
 - Step 4 reports `account_count: 1` with a `block_id`, and the file's format is
@@ -160,62 +162,47 @@ The shared node, and `CLOCK`. `NONE=11111111111111111111111111111111` is an id n
 ## TRPC-005 — Start a node from exactly a seeded state
 
 ### Expected
-`state schema` names the accepted formats (`lgs-state-snapshot/1`, `lgs-account-snapshot/1`,
-or a rocksdb dir), the state format version (`nssa-v03`), the LEZ ref/commit and the seedable
-fields. `state seed` validates the snapshot, writes a state dir and reports the seed kind,
-LEZ commit, format version and account counts. `start --state` builds genesis from exactly
-the snapshot, with none of the debug config's sample accounts. On LEZ v0.2.4 each seeded
-public balance becomes a `supply_account` genesis action that credits the account's **vault
-PDA**, not the account: `state seed` warns about that, and `account get` on the account
-itself reads `missing`. The debug config's `supply_bridge_account` entry stays, and the
-sequencer's built-in testnet state is always present; neither is a leak. `state export`
-writes named public balances from a running node.
+`state schema` names the accepted inputs (`lgs-state-snapshot/2` JSON, or a stopped node's
+work directory), the state format version (`lez-v0.4`), the LEZ ref/commit and the seedable
+fields (public: `key`, `balance`, optional `account_id`; private: `address`, `balance`).
+`state seed` validates the snapshot, writes a state dir and reports the seed kind
+(`config` for a snapshot, `home` for a node directory), LEZ commit, format version and
+account counts. `start --state` builds genesis from exactly the snapshot: each public
+account is funded by its initial signing key (the account id is derived from it), and the
+network config's own supply actions are dropped. LEZ's built-in initial state (the dev
+funder among it) is always present; that is not a leak. A stopped node's directory is copied
+verbatim, so a node started from it resumes with its data, nonces and blocks.
 
 ### Preconditions
-TNODE-002. At the default pin, the debug-config sample accounts and their vault PDAs are:
-
-| account | vault PDA | role here |
-|---|---|---|
-| `CbgR6tj5kWx5oziiFptM7jMvrQeYY3Mzaao6ciuhSr2r` | `G1u9gmu1Gb8PG59zHZYNL5WdJNNtBKEN4U5qUdx2y6sG` | seeded with 4242 |
-| `2RHZhw9h534Zr3eq2RGhQete2Hh667foECzXPmSkGni2` | `BAX2jjbhmT3CgDBi9MCFMgFsCeKECtaiyj1XDwXfZGrR` | left out of the seed |
+TNODE-002 and WALLET-001 (a project wallet to make a key in).
 
 ### Steps
-1. On an unseeded node (the shared one works): `tn account get --url "$TN_URL" --account-id BAX2jjbhmT3CgDBi9MCFMgFsCeKECtaiyj1XDwXfZGrR --json | jq '.state, .balance'`
-2. `tn state schema --project "$P" --json`
-3. `echo '{"format":"lgs-state-snapshot/1","public_accounts":[{"account_id":"CbgR6tj5kWx5oziiFptM7jMvrQeYY3Mzaao6ciuhSr2r","balance":4242}],"private_accounts":[]}' > seed.json && tn state seed --project "$P" --input seed.json --output ./seeded --json`
-4. `SJ=$(tn start --project "$P" --state ./seeded --json); SEEDED=$(echo "$SJ" | jq -r .rpc_url)`
-5. `for a in G1u9gmu1Gb8PG59zHZYNL5WdJNNtBKEN4U5qUdx2y6sG CbgR6tj5kWx5oziiFptM7jMvrQeYY3Mzaao6ciuhSr2r BAX2jjbhmT3CgDBi9MCFMgFsCeKECtaiyj1XDwXfZGrR; do tn account get --url "$SEEDED" --account-id $a --json | jq -c '{state, balance}'; done`
-6. `tn state export --url "$SEEDED" --account-id G1u9gmu1Gb8PG59zHZYNL5WdJNNtBKEN4U5qUdx2y6sG --output /tmp/export.json --json; jq . /tmp/export.json`, then stop the node.
+1. Make a fresh account and read its key:
+   `ID=$("$SCAFFOLD_BIN" -q wallet -- account new public | grep -o 'Public/[A-Za-z0-9]*' | cut -d/ -f2); K=$("$SCAFFOLD_BIN" -q wallet -- account get --account-id Public/$ID --keys | sed -n 's/^initial key //p')`
+2. On an unseeded node (the shared one works): `tn account get --url "$TN_URL" --account-id "$ID" --json | jq -c '{state, balance}'`
+3. `tn state schema --project "$P" --json`
+4. `echo "{\"format\":\"lgs-state-snapshot/2\",\"public_accounts\":[{\"key\":\"$K\",\"balance\":4242,\"account_id\":\"$ID\"}],\"private_accounts\":[]}" > seed.json && tn state seed --project "$P" --input seed.json --output ./seeded --json`
+5. `SJ=$(tn start --project "$P" --state ./seeded --json); SEEDED=$(echo "$SJ" | jq -r .rpc_url); NODE5=$(echo "$SJ" | jq -r .state_dir)`, then
+   `for a in "$ID" 7VDm7YRPvimbZgCzuFqCGf6RwPsTV3XY5W9DzT71oain; do tn account get --url "$SEEDED" --account-id $a --json | jq -c '{state, balance}'; done`
+6. `tn stop --node "$NODE5" --project "$P" --preserve-work-dir; tn state seed --project "$P" --input "$NODE5" --output ./resumed --json`, then start from `./resumed`, read `$ID` again and stop it.
 
 ### Success criteria
-- Step 1 reads `present`, balance 20000: the sample account exists without a seed. Without
-  this control, step 5's `missing` proves nothing.
-- Step 2 reports `nssa-v03` and the three accepted inputs. Step 3 writes `./seeded` and warns
-  that the balance is credited to the vault PDA.
-- Step 5 reads `present` / 4242 for the seeded vault, `missing` for the seeded account
-  itself, and `missing` for the left-out vault: the seed replaced the sample accounts.
-- Step 6 writes a snapshot naming the vault with balance 4242.
-
-### Notes
-For another pin or account, derive the vault: seed = `sha256("/LEZ/v0.3/VaultSeed/00000000000/"
-‖ account_id)`, PDA = base58 of `sha256("/LEE/v0.2/AccountId/PDA/" ‖ 8 zero bytes ‖
-vault_program_id ‖ seed)`, where `vault_program_id` is the `VAULT_ID` words (little-endian
-`u32`s) in `<lez>/target/release/build/programs-*/out/lez/programs/mod.rs`. Pins up to LEZ
-v0.2.3 seed through `initial_public_accounts` / `initial_private_accounts` instead, with no
-default accounts. A `start` that fails with ``sequencer_config.json has no numeric
-`genesis_id` `` means scaffold read a v0.2.4 config the older way. A state dir holding a
-node's preserved `rocksdb/` resumes from it verbatim (TRPC-007); the JSON snapshot carries
-public balances only, because the pinned RPC exposes nothing else.
+- Step 2 reads `missing`: without this control, step 5's balance proves nothing.
+- Step 3 reports `lez-v0.4` and both accepted inputs. Step 4 writes `./seeded` with
+  `seed_kind: config` and `public_account_count: 1` (a warning that the snapshot carries no
+  `lez_commit` is expected).
+- Step 5 reads `present` / 4242 for the seeded account and `present` for the dev funder.
+- Step 6 reports `seed_kind: home`, and the resumed node reads `present` / 4242.
 
 ## TRPC-006 — Bad snapshots are rejected up front
 
 ### Expected
-`state seed` rejects an unknown format with `format mismatch`; a `public_accounts` entry with
-any field other than `account_id`/`balance` with `storage schema mismatch` naming the field;
-non-empty `private_accounts` on LEZ v0.2.4 with `storage schema mismatch`; a `lez_commit`
-different from the project pin with `lez pin mismatch`; and undecodable accounts with
-`account decode error`. All exit non-zero before anything is created: no output dir, no
-`seeds/seed-*` dir, no node.
+`state seed` rejects an unknown format with `format mismatch` (a version-1 state snapshot or
+an account snapshot with a hint at what to use instead); a `public_accounts` entry with any
+field other than `key`/`balance`/`account_id` with `storage schema mismatch` naming the
+field; a `lez_commit` different from the project pin with `lez pin mismatch`; and an
+undecodable key with `account decode error`. All exit non-zero before anything is created:
+no output dir, no `seeds/seed-*` dir, no node.
 
 ### Preconditions
 TNODE-001. No node needed.
@@ -223,35 +210,31 @@ TNODE-001. No node needed.
 ### Steps
 1. Seed each bad snapshot and print the first error line:
    ```bash
-   H='"format":"lgs-state-snapshot/1"'; ID=CbgR6tj5kWx5oziiFptM7jMvrQeYY3Mzaao6ciuhSr2r
-   NPK=$(seq -s, 1 32)
+   H='"format":"lgs-state-snapshot/2"'; K=0021d1eb961bb1658bf95497a3727fffb7bf93c0f5bb186b1487a63aeef38636f2
    bad() { echo "$2" > /tmp/bad-seed.json; tn state seed --project "$P" --input /tmp/bad-seed.json --output ./rejected 2>&1 | grep -m1 -E 'mismatch|decode error'; echo "$1 exit=${PIPESTATUS[0]}"; }
    bad format  '{"format":"bogus/1"}'
-   bad field   "{$H,\"public_accounts\":[{\"account_id\":\"$ID\",\"balance\":1,\"nonce\":3}]}"
-   bad private "{$H,\"public_accounts\":[],\"private_accounts\":[{\"npk\":[$NPK],\"account\":{\"balance\":5}}]}"
-   bad pin     "{$H,\"lez_commit\":\"deadbeef\",\"public_accounts\":[{\"account_id\":\"$ID\",\"balance\":1}]}"
-   bad id      "{$H,\"public_accounts\":[{\"account_id\":\"not-base58!!\",\"balance\":1}]}"
+   bad v1      '{"format":"lgs-state-snapshot/1","public_accounts":[]}'
+   bad field   "{$H,\"public_accounts\":[{\"key\":\"$K\",\"balance\":1,\"nonce\":3}]}"
+   bad pin     "{$H,\"lez_commit\":\"deadbeef\",\"public_accounts\":[{\"key\":\"$K\",\"balance\":1}]}"
+   bad key     "{$H,\"public_accounts\":[{\"key\":\"zz\",\"balance\":1}]}"
    ```
 2. `ls -d ./rejected "$P"/.scaffold/test-nodes/seeds/seed-* 2>&1`
 
 ### Success criteria
-- In order: `format mismatch`; `storage schema mismatch` naming `nonce`; `storage schema
-  mismatch` (private accounts); `lez pin mismatch`; `account decode error … is not base58`.
-  Every line ends in a non-zero exit.
+- In order: `format mismatch` with no hint; `format mismatch` explaining that version 1
+  named accounts by id; `storage schema mismatch` naming `nonce`; `lez pin mismatch`;
+  `account decode error … is not hex`. Every line ends in a non-zero exit.
 - Step 2 finds neither `./rejected` nor any `seeds/seed-*` dir. (An existing `--output` dir
   is never removed.)
-
-### Notes
-A private entry needs `npk` (32 numbers) and `account`; a malformed one fails earlier with
-`account decode error: missing field \`npk\``, which is not the check intended here.
 
 ## TRPC-007 — A real wallet transaction is observed as committed, also after a database restart
 
 ### Expected
-A test node on the wallet's port executes a real `wallet topup` (`auth-transfer init` plus
-`pinata claim`). `blocks wait` then shows blocks with `has_user_transactions: true`,
-`transaction_count: 2`, and a non-clock `kind: "public"` tx with a real hash, and `tx wait
---hash` reports it `committed` with its block. After the node is stopped with
+A test node on the wallet's port executes a real `wallet topup` (a dev funder
+`auth-transfer send`). `blocks wait` then shows a block with `has_user_transactions: true`,
+`transaction_count: 3` (the transfer plus the two system txs), and an `is_user: true` tx
+whose hash equals the `Tx:` topup printed, and `tx wait --hash` reports it `committed` with
+its block. After the node is stopped with
 `--preserve-work-dir` and restarted with `--state <its dir>`, `tx wait --hash <old>
 --after-block <b>` still reports `committed` with the original block, even when `<b>` is
 later than the commit block: scaffold scans blocks when the node's `getTransaction` has no
@@ -259,21 +242,21 @@ answer. If a scanned block holds a privacy-preserving tx, the result is `timeout
 stateful rejection.
 
 ### Preconditions
-TNODE-002, plus BUILD-001 in the same project (wallet built, default wallet seeded).
-Localnet stopped, so port 3040 is free.
+TNODE-002, plus BUILD-001 in the same project (wallet built, project wallet created).
+Localnet stopped, so `[localnet].port` is free; `$PORT` is that port.
 
 ### Steps
-1. `SJ=$(tn start --project "$P" --port 3040 --preserve-work-dir --json); URL=$(echo "$SJ" | jq -r .rpc_url); DIR=$(echo "$SJ" | jq -r .state_dir)`
-2. `HEAD0=$(tn blocks head --url "$URL" --json | jq -r .block_id); ( cd "$P" && "$SCAFFOLD_BIN" wallet topup )`
+1. `SJ=$(tn start --project "$P" --port "$PORT" --preserve-work-dir --json); URL=$(echo "$SJ" | jq -r .rpc_url); DIR=$(echo "$SJ" | jq -r .state_dir)`
+2. `HEAD0=$(tn blocks head --url "$URL" --json | jq -r .block_id); ( cd "$P" && "$SCAFFOLD_BIN" wallet topup | grep Tx: )`
 3. `tn blocks wait --url "$URL" --after "$HEAD0" --count 6 --timeout-sec 90 --json > /tmp/blocks.json; jq -c '.blocks[] | select(.has_user_transactions) | {block_id, transaction_count}' /tmp/blocks.json; jq '[.blocks[].fully_parsed] | all' /tmp/blocks.json`
-4. `HASH=$(jq -r '[.blocks[].transactions[] | select(.is_clock | not) | .hash][0]' /tmp/blocks.json); tn tx wait --url "$URL" --hash "$HASH" --after-block "$HEAD0" --json`
+4. `HASH=$(jq -r '[.blocks[].transactions[] | select(.is_user) | .hash][0]' /tmp/blocks.json); tn tx wait --url "$URL" --hash "$HASH" --after-block "$HEAD0" --json`
 5. `tn stop --node "$DIR" --project "$P" --preserve-work-dir; SJ=$(tn start --project "$P" --state "$DIR" --json); URL2=$(echo "$SJ" | jq -r .rpc_url)`
 6. `LATER=$(tn blocks head --url "$URL2" --json | jq -r .block_id); tn tx wait --url "$URL2" --hash "$HASH" --after-block "$LATER" --json`,
    then stop the resumed node and `rm -rf "$DIR"`.
 
 ### Success criteria
-- `topup` exits 0. At least one block has 2 transactions including a non-clock public tx, and
-  the `all` check over every block (clock-only ones included) prints `true`.
+- `topup` exits 0. One block has 3 transactions including an `is_user` tx whose hash is the
+  `Tx:` line's, and the `all` check over every block prints `true`.
 - Step 4 prints `committed` with that block's `block_id` and a `timestamp`, and exits 0.
 - Step 5's node resumes at the old height, and step 6 prints `committed` with the same
   `block_id` as step 4.
@@ -284,5 +267,5 @@ The wallet talks to the `sequencer_addr` in its config, so the node must be on t
 `topup` prints a sequencer-unreachable hint instead, that hint must name the configured
 port. A user-tx block classified as clock-only, or `fully_parsed: false` on a plain public
 tx, is a wire-format regression: this is the only scenario that checks the block parser
-against a really executed transaction. At the default pin a resumed node still answers
-`getTransaction` for old transactions; older pins forgot them. Both must give `committed`.
+against a really executed transaction. A resumed node may or may not answer
+`getTransaction` for old transactions; both must give `committed`.

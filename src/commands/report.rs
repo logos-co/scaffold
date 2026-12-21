@@ -642,7 +642,7 @@ fn collect_build_evidence(
     project: &crate::model::Project,
     sanitize_ctx: &SanitizeContext,
 ) -> BuildEvidenceReport {
-    let guest_src_dir = project.root.join("methods/guest/src/bin");
+    let guest_src_dir = crate::commands::deploy::program_sources_dir(project);
     let workspace_target = project.root.join("target");
 
     let mut guest_programs = Vec::new();

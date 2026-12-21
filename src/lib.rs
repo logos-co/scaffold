@@ -2,7 +2,6 @@ pub(crate) type DynResult<T> = anyhow::Result<T>;
 
 pub mod api;
 
-pub(crate) mod circuits;
 pub(crate) mod cli;
 pub(crate) mod cli_help;
 pub(crate) mod commands;
@@ -10,13 +9,12 @@ pub(crate) mod config;
 pub(crate) mod constants;
 pub(crate) mod doctor_checks;
 pub(crate) mod error;
-pub(crate) mod lez_layout;
+pub(crate) mod lez;
 pub(crate) mod migrate;
 pub(crate) mod model;
 pub(crate) mod process;
 pub(crate) mod project;
 pub(crate) mod repo;
-pub(crate) mod sequencer_config;
 pub(crate) mod state;
 pub(crate) mod template;
 pub(crate) mod testnode;
@@ -72,14 +70,15 @@ fn exit_like_sigpipe() -> ! {
     std::process::exit(141)
 }
 
-/// `print!`/`println!` panic when stdout is a closed pipe; turn that one panic into a
-/// quiet SIGPIPE death and leave every other panic to the default hook.
+/// `print!`/`println!` (and `eprint!`/`eprintln!`) panic when their stream is a closed
+/// pipe, as with `lgs deploy 2>&1 | head`; turn that panic into a quiet SIGPIPE death and
+/// leave every other panic to the default hook.
 fn install_closed_stdout_hook() {
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        if info
-            .to_string()
-            .contains("failed printing to stdout: Broken pipe")
+        let message = info.to_string();
+        if message.contains("failed printing to stdout: Broken pipe")
+            || message.contains("failed printing to stderr: Broken pipe")
         {
             exit_like_sigpipe();
         }

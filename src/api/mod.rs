@@ -110,7 +110,6 @@ pub use crate::model::{
 
 use crate::commands::basecamp::{basecamp_for_project, BasecampAction};
 use crate::commands::build::cmd_build_shortcut;
-use crate::commands::client::generate_clients_from_current_idl;
 use crate::commands::deploy::deploy_for_project;
 use crate::commands::doctor::build_doctor_report;
 use crate::commands::idl::build_idl_for_current_project;
@@ -182,15 +181,14 @@ impl Project {
 
     /// Resolve every path scaffold derives for this project: cache root,
     /// pinned repo checkouts, vendored binaries, wallet home, localnet state
-    /// and log files, and the circuits directory. Nothing is created or
-    /// downloaded; paths are reported whether or not they exist yet.
+    /// and log files. Nothing is created or downloaded; paths are reported
+    /// whether or not they exist yet.
     pub fn paths(&self) -> Result<ProjectPaths> {
         let (cache_root, source) = resolve_cache_root(&self.inner).map_err(error::classify)?;
         let lez_repo = resolve_repo_path(&self.inner, &self.inner.config.lez, "lez")
             .map_err(error::classify)?;
         let spel_repo = resolve_repo_path(&self.inner, &self.inner.config.spel, "spel")
             .map_err(error::classify)?;
-        let circuits_dir = crate::circuits::circuits_dir_for_project(&self.inner);
         Ok(ProjectPaths {
             root: self.inner.root.clone(),
             scaffold_toml: self.inner.root.join("scaffold.toml"),
@@ -204,7 +202,8 @@ impl Project {
             wallet_home: self.inner.root.join(&self.inner.config.wallet_home_dir),
             localnet_state: self.inner.root.join(".scaffold/state/localnet.state"),
             sequencer_log: self.inner.root.join(".scaffold/logs/sequencer.log"),
-            circuits_dir,
+            localnet_home: crate::commands::localnet::sequencer_home(&self.inner),
+            deployments: crate::commands::deployments::deployments_path(&self.inner.root),
         })
     }
 
@@ -214,36 +213,23 @@ impl Project {
     /// wallet, spel). Streams build progress to stdout; external-command
     /// failures surface as [`Error::Command`].
     pub fn setup(&self, options: &SetupOptions) -> Result<()> {
-        setup_for_project(&self.inner, options.prebuilt).map_err(error::classify)
+        let SetupOptions {} = options;
+        setup_for_project(&self.inner).map_err(error::classify)
     }
 
     /// Build the project workspace and guest programs (chains `setup`
     /// internally, mirroring `lgs build`). Temporarily changes the process
     /// working directory to the project root.
     pub fn build(&self, options: &BuildOptions) -> Result<()> {
-        cmd_build_shortcut(
-            Some(self.inner.root.clone()),
-            options.prebuilt,
-            options.guest.map(Into::into),
-        )
-        .map_err(error::classify)
+        cmd_build_shortcut(Some(self.inner.root.clone()), options.guest.map(Into::into))
+            .map_err(error::classify)
     }
 
-    /// Build IDL files for the current project (framework projects only).
+    /// Regenerate a SPEL project's IDL (`make idl` with the vendored `spel`).
     /// Temporarily changes the process working directory to the project root.
     pub fn build_idl(&self) -> Result<()> {
         crate::project::run_in_project_dir(Some(&self.inner.root), || {
             build_idl_for_current_project()
-        })
-        .map_err(error::classify)
-    }
-
-    /// Generate client code from the current IDL files (framework projects
-    /// only). Temporarily changes the process working directory to the
-    /// project root.
-    pub fn build_client(&self) -> Result<()> {
-        crate::project::run_in_project_dir(Some(&self.inner.root), || {
-            generate_clients_from_current_idl()
         })
         .map_err(error::classify)
     }
@@ -356,8 +342,7 @@ impl Project {
     }
 
     /// Forward raw arguments to the vendored wallet binary with the project's
-    /// wallet environment (`NSSA_WALLET_HOME_DIR` and its LEZ v0.2.0 rename
-    /// `LEE_WALLET_HOME_DIR`), streaming its output.
+    /// wallet environment (`LEE_WALLET_HOME_DIR`), streaming its output.
     /// Non-zero exit surfaces as [`Error::Command`].
     pub fn wallet_passthrough(&self, args: &[String]) -> Result<()> {
         cmd_wallet_proxy(&self.inner, args).map_err(error::classify)
@@ -487,7 +472,7 @@ impl LocalnetHandle {
 
 /// Every path scaffold derives for a project. Reported as configured/derived;
 /// existence is not guaranteed (run [`Project::setup`] to materialise
-/// binaries, repos, and circuits).
+/// binaries and repos).
 #[derive(Clone, Debug)]
 pub struct ProjectPaths {
     pub root: PathBuf,
@@ -513,23 +498,21 @@ pub struct ProjectPaths {
     pub localnet_state: PathBuf,
     /// Sequencer log file.
     pub sequencer_log: PathBuf,
-    /// Circuits release directory (env override or cache location).
-    pub circuits_dir: PathBuf,
+    /// The localnet sequencer's home: its config, keys and chain database.
+    pub localnet_home: PathBuf,
+    /// Where `deploy` records each program's address (`program_id`).
+    pub deployments: PathBuf,
 }
 
-/// Options for [`Project::setup`].
+/// Options for [`Project::setup`]. None today; kept so options can be added
+/// without breaking callers.
 #[derive(Clone, Debug, Default)]
-pub struct SetupOptions {
-    /// Download prebuilt binaries instead of compiling from source, falling
-    /// back to a source build when no prebuilt exists for the pinned commit.
-    pub prebuilt: bool,
-}
+#[non_exhaustive]
+pub struct SetupOptions {}
 
 /// Options for [`Project::build`].
 #[derive(Clone, Debug, Default)]
 pub struct BuildOptions {
-    /// See [`SetupOptions::prebuilt`].
-    pub prebuilt: bool,
     /// Override the project's `[build].guest` setting for this build.
     /// `None` (the default) uses `scaffold.toml`.
     pub guest: Option<GuestBuild>,
@@ -775,7 +758,7 @@ mod tests {
         fs::write(
             root.join("scaffold.toml"),
             r#"[scaffold]
-version = "0.2.0"
+version = "0.3.0"
 
 [repos.lez]
 source = "https://github.com/logos-blockchain/logos-execution-zone.git"
@@ -852,6 +835,14 @@ port = 3040
         assert_eq!(
             paths.sequencer_log,
             temp.path().join(".scaffold/logs/sequencer.log")
+        );
+        assert_eq!(
+            paths.localnet_home,
+            temp.path().join(".scaffold/localnet/home")
+        );
+        assert_eq!(
+            paths.deployments,
+            temp.path().join(".scaffold/state/deployments.json")
         );
         assert!(paths
             .sequencer_binary

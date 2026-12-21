@@ -15,7 +15,7 @@ scenarios:
     source: DOGFOODING.md@740e5e9 B1
     depends_on: [BCSETUP-001]
   - id: BCSETUP-004
-    title: Pin changes - retired defaults move forward, unsynced edits are refused
+    title: Pin changes without a re-run of setup are refused
     priority: P2
     provenance: documented
     source: DOGFOODING.md@740e5e9 B1
@@ -37,8 +37,9 @@ retired: [BCSETUP-003, BCSETUP-005, BCSETUP-008]
 
 `basecamp setup` is opt-in. It builds the pinned basecamp app and `lgpm` with Nix
 (`[repos.basecamp]` and `[repos.lgpm]`, both `build = "nix-flake"`) and seeds the `alice`
-and `bob` profiles under `.scaffold/basecamp/profiles/`. Scaffold supports basecamp 0.3.0
-only, and the basecamp and lgpm pins move as one set. Related:
+and `bob` profiles under `.scaffold/basecamp/profiles/`. Scaffold supports basecamp 0.4.2
+only, and the basecamp and lgpm pins move as one set (`init` moves an older project's pins
+forward; see CREATE-008). Related:
 [Basecamp modules](basecamp-modules.md), [Basecamp launch](basecamp-launch.md).
 
 What a host can run: BCSETUP-006 and BCLAUNCH-005 need neither Nix nor a basecamp build.
@@ -57,8 +58,9 @@ via Nix, logging to `.scaffold/logs/<ts>-setup-*.log`, seeds
 `[repos.basecamp.attr]` map selects the host's attr and survives re-serialization. Nothing
 lands on `PATH`, and nothing is written to the global `~/.local/share/Logos` or
 `~/Library/Application Support/Logos`. Basecamp's bundled modules stay inside its nix output
-(`modules/`: `capability_module`, `modules_state`, `package_downloader`, `package_manager`;
-`plugins/`: `package_manager_ui` and the manifest-less `main_ui`). They are never copied into
+(`modules/`: `capability_module`, `intents_module`, `modules_state`, `package_downloader`,
+`package_manager`, `storage_module`; `plugins/`: `app_manager_ui`, `package_manager_ui` and the
+manifest-less `main_ui`). They are never copied into
 a profile, so a freshly seeded profile's `modules_dir` is empty.
 
 The entry point scaffold execs for the dev `#app` attr is `bin/LogosBasecamp`, a shell
@@ -67,9 +69,9 @@ launcher that sets the Qt paths and then execs the hidden `bin/.LogosBasecamp`. 
 binary run directly does not.
 
 ### Preconditions
-Nix with flakes and the GitHub probe from product.md printing `200`. About 5 GB of free RAM,
+Nix with flakes and the GitHub probe from product.md printing `200`. About 10 GB of free RAM,
 or the CI-build route from product.md (record which). A module project (`$MODULE_PROJECT`)
-built with `logos-module-builder` 0.3.0; run `"$SCAFFOLD_BIN" init` there if it has no
+built with `logos-module-builder` 0.4.0; run `"$SCAFFOLD_BIN" init` there if it has no
 `scaffold.toml`.
 
 ### Steps
@@ -103,9 +105,8 @@ pin always rebuilds. `lgpm` is re-substituted quickly, and profiles are seeded a
 Right after setup (before any modules are captured), `basecamp doctor` shows four PASS rows:
 `basecamp binary`, `lgpm binary`, `basecamp profile alice` and `basecamp profile bob`, plus a
 `basecamp pin set` row that passes on default pins and warns only when exactly one of the
-pair is at the default. A project pinned away from both defaults (to revs that are not
-retired defaults either) also passes, with the note `both pinned away from the scaffold
-defaults (scaffold supports basecamp 0.3.0)`. `--json` carries the same checks.
+pair is at the default. A project pinned away from both defaults also passes, with the note
+`both pinned away from the scaffold defaults (scaffold supports basecamp 0.4.2)`. `--json` carries the same checks.
 
 ### Preconditions
 BCSETUP-001. Back up `scaffold.toml` for step 3.
@@ -113,8 +114,7 @@ BCSETUP-001. Back up `scaffold.toml` for step 3.
 ### Steps
 1. `time "$SCAFFOLD_BIN" basecamp setup`
 2. `"$SCAFFOLD_BIN" basecamp doctor; "$SCAFFOLD_BIN" basecamp doctor --json | jq -e .checks > /dev/null`
-3. Set `[repos.basecamp].pin` and `[repos.lgpm].pin` to two other commit SHAs (neither the
-   defaults nor the retired 0.2.3 pair), run
+3. Set `[repos.basecamp].pin` and `[repos.lgpm].pin` to two other commit SHAs, run
    `"$SCAFFOLD_BIN" basecamp doctor --json | jq '.checks[] | select(.name == "basecamp pin set")'`,
    and restore `scaffold.toml`.
 
@@ -125,45 +125,32 @@ BCSETUP-001. Back up `scaffold.toml` for step 3.
 - Step 3's row has `"status": "pass"` and a `detail` containing `both pinned away from the
   scaffold defaults`. A `basecamp build pin` warning next to it is expected.
 
-## BCSETUP-004 — Pin changes - retired defaults move forward, unsynced edits are refused
+## BCSETUP-004 — Pin changes without a re-run of setup are refused
 
 ### Expected
-With the previous default set in `scaffold.toml` (basecamp 0.2.3:
-`[repos.basecamp].pin = "aa237766baf61404e12da86b7303cb41065464c9"`, `[repos.lgpm].pin =
-"202af6fa0f0f4493bc59c8a609dff9326f78a18d"`), `basecamp doctor` warns `basecamp 0.2.3, a
-retired scaffold default; scaffold supports basecamp 0.3.0 only`. `basecamp setup` then
-prints one rewrite line per pin, rewrites both and leaves doctor green. It also upgrades the
-pair when one half is retired and the other is empty or at the current default. Only a
-retired basecamp pin next to a hand-picked lgpm pin is left alone, with doctor telling you
-to set both by hand.
-
 After a pin changes without a re-run of `setup`, `basecamp install` and `basecamp launch`
 refuse with `basecamp was set up for pin <old> but scaffold.toml now pins <new>; run:
 logos-scaffold basecamp setup` (`lgpm was set up for pin …` for the lgpm pin), and doctor
 shows a `basecamp build pin` / `lgpm build pin` warning. `.scaffold/state/basecamp.state`
-records both pins (`pin=` and `lgpm_pin=`). A state file written before `lgpm_pin=` existed
-has nothing to compare against, so it passes until the next `setup` writes the line.
+records both pins (`pin=` and `lgpm_pin=`). A state file without an `lgpm_pin=` line has
+nothing to compare against, so it passes until the next `setup` writes the line. Changing
+just one pin of the pair makes `basecamp pin set` warn, naming both keys.
 
 ### Preconditions
 BCSETUP-001. Back up `scaffold.toml` and `.scaffold/state/basecamp.state`; restore
 `scaffold.toml` between steps.
 
 ### Steps
-1. Change `[repos.lgpm].pin` to another rev: `"$SCAFFOLD_BIN" basecamp install; echo "exit=$?"; "$SCAFFOLD_BIN" basecamp doctor | grep 'build pin'`
+1. Change `[repos.lgpm].pin` to another rev: `"$SCAFFOLD_BIN" basecamp install; echo "exit=$?"; "$SCAFFOLD_BIN" basecamp doctor | grep -E 'build pin|pin set'`
 2. `sed -i.bak '/^lgpm_pin=/d' .scaffold/state/basecamp.state`, change `[repos.lgpm].pin`
-   again, and run `"$SCAFFOLD_BIN" basecamp doctor | grep 'build pin'`.
-3. Set only the basecamp pin to the retired value and the lgpm pin to any other rev, then
-   `"$SCAFFOLD_BIN" basecamp setup; "$SCAFFOLD_BIN" basecamp doctor; grep -A3 'repos.basecamp\|repos.lgpm' scaffold.toml`
-4. Set both retired pins: `"$SCAFFOLD_BIN" basecamp doctor`, then
-   `"$SCAFFOLD_BIN" basecamp setup && grep -A3 'repos.basecamp\|repos.lgpm' scaffold.toml && grep '^lgpm_pin=' .scaffold/state/basecamp.state`
+   again, and run `"$SCAFFOLD_BIN" basecamp doctor | grep 'build pin'`. Restore both files.
+3. `"$SCAFFOLD_BIN" basecamp setup && grep '^lgpm_pin=' .scaffold/state/basecamp.state && "$SCAFFOLD_BIN" basecamp doctor | grep -c WARN`
 
 ### Success criteria
 - Step 1: `install` exits non-zero with the `lgpm was set up for pin` message, and doctor
-  shows `lgpm build pin`. Step 2 prints no `build pin` row.
-- Step 3 changes neither pin, and the remediation names both.
-- Step 4: doctor warns about the retired default; `setup` prints two `-> ` rewrite lines,
-  `scaffold.toml` holds the current default pins, and the state file has an `lgpm_pin=` line
-  again.
+  shows `lgpm build pin` and a warning `basecamp pin set` row naming both pins. Step 2
+  prints no `build pin` row.
+- Step 3: the state file has an `lgpm_pin=` line again, and doctor has no warning.
 
 ## BCSETUP-006 — Without Nix or before setup - help, docs and one-line hints
 
@@ -204,13 +191,14 @@ that `basecamp install` turns into hints carry these exact strings:
 |---|---|---|
 | `hashes` stripped, current lgpm | `Package validation failed: Missing content hashes in manifest` | rebuild with current module tooling |
 | dev `.lgx`, portable lgpm | `Package does not contain variant for platform: …` | variant mismatch |
-| 0.3.x UI package with an icon, retired lgpm `202af6fa0f0f4493bc59c8a609dff9326f78a18d` | `Package validation failed: Forbidden root entry: assets` | pin set (`… built by newer module tooling than the installer …`) |
+| portable `.lgx`, dev lgpm | `This is a dev build, which installs only '-dev' variants; …` (after the `has no variant matching this platform` warning) | variant mismatch |
+| UI package with an icon, lgpm older than the module tooling (for example `202af6fa0f0f4493bc59c8a609dff9326f78a18d`) | `Package validation failed: Forbidden root entry: assets` | pin set (`… built by newer module tooling than the installer …`) |
 | `"name": ""`, current lgpm | `Package validation failed: Manifest: 'name' field is empty` | none: raw lgpm stderr |
 
 ### Preconditions
 Nix with GitHub access. A core module project (`$MODULE_PROJECT`) and a UI module with an
 icon (`$UI_PROJECT`): `templates/minimal-module` and `templates/ui-qml` of
-`logos-module-builder` 0.3.0, set up as "Basecamp environment" in product.md describes.
+`logos-module-builder` 0.4.0, set up as "Basecamp environment" in product.md describes.
 
 ### Steps
 1. Build both lgpm attrs and the `.lgx`, inspect it, and install it for real:
@@ -230,6 +218,7 @@ icon (`$UI_PROJECT`): `templates/minimal-module` and `templates/ui-qml` of
    inst /tmp/lgpm-portable /tmp/mod-lgx/*.lgx
    (cd "$X" && cp manifest.json /tmp/manifest.orig && jq 'del(.hashes)' /tmp/manifest.orig > manifest.json && tar czf /tmp/nohash.lgx manifest.json variants); inst /tmp/lgpm-dev /tmp/nohash.lgx
    (cd "$X" && jq '.name=""' /tmp/manifest.orig > manifest.json && tar czf /tmp/noname.lgx manifest.json variants); inst /tmp/lgpm-dev /tmp/noname.lgx
+   nix build .#lgx-portable --out-link /tmp/mod-lgx-portable && inst /tmp/lgpm-dev /tmp/mod-lgx-portable/*.lgx
    ```
 3. `nix build github:logos-co/logos-package-manager/202af6fa0f0f4493bc59c8a609dff9326f78a18d#cli --out-link /tmp/lgpm-old`,
    build the UI module (`cd "$UI_PROJECT" && nix build .#lgx --out-link /tmp/ui-lgx`), then
@@ -238,8 +227,8 @@ icon (`$UI_PROJECT`): `templates/minimal-module` and `templates/ui-qml` of
 ### Success criteria
 - Step 1: both lgpm attrs build, `hashes.root` and `name` are non-empty, a `<host>-dev`
   variant exists, and the install prints `Installed to:` with `exit=0`.
-- Step 2 fails three times, in order, with the variant, content-hash and empty-name strings
-  from the table.
+- Step 2 fails four times, in order, with the portable-lgpm variant, content-hash,
+  empty-name and dev-build strings from the table.
 - Step 3: the retired lgpm fails with `Forbidden root entry: assets`; the current one
   installs the same package.
 

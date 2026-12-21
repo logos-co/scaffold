@@ -1,7 +1,7 @@
 //! Isolated, short-lived sequencer test nodes.
 //!
 //! Unlike `localnet` — one long-lived developer sequencer per project, on a
-//! fixed port, with state inside the vendored LEZ checkout — a test node is
+//! fixed port — a test node is
 //! an independent sequencer instance with its own RPC port, patched config,
 //! database, log file, and runtime directory. Test nodes are designed for
 //! integration tests: repeatable startup, isolated state, dynamic ports,
@@ -10,10 +10,9 @@
 //! Each node lives in a runtime directory (default
 //! `<project>/.scaffold/test-nodes/<id>`) containing:
 //!
-//! - `sequencer_config.json` — patched copy of the pinned LEZ debug config
-//!   with `home` pointed at the runtime directory;
-//! - `rocksdb/` — the node's own chain database (created by the sequencer,
-//!   or pre-seeded from a caller-provided state directory);
+//! - `home/` — the node's sequencer home: config, keys and chain database,
+//!   set up from LEZ's local network config (or copied from a seeded state
+//!   directory);
 //! - `sequencer.log` — captured stdout/stderr;
 //! - `node.json` — node metadata used by `status` / `stop` and by handles
 //!   reconnecting from another process.
@@ -37,17 +36,14 @@ use anyhow::{anyhow, bail, Context};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::circuits::ensure_circuits_for_project;
 use crate::commands::localnet::find_r0vm_path_for_lez;
 use crate::commands::wallet_support::{rpc_get_last_block_id, RpcReachabilityError};
 use crate::constants::SEQUENCER_BIN_REL_PATH;
 use crate::error::BlockTimingValidationError;
+use crate::lez::{ensure_sequencer_home, localnet_network_config, sequencer_start_args};
 use crate::model::Project;
 use crate::process::{pid_running, port_open, spawn_to_log, wait_for_pid_exit};
 use crate::project::resolve_repo_path;
-use crate::sequencer_config::{
-    apply_common_runtime_overrides, loopback_listen_args, patch_runtime_sequencer_config,
-};
 use crate::DynResult;
 
 /// Project-relative directory holding test-node runtime directories.
@@ -79,8 +75,9 @@ pub enum PortSelection {
 /// Configuration for starting a test node.
 #[derive(Clone, Debug, Default)]
 pub struct TestNodeConfig {
-    /// Pre-seeded state directory (containing a `rocksdb/` database) to copy
-    /// into the node's runtime directory before startup. `None` starts from
+    /// Pre-seeded state directory (`state seed` output, or a stopped node's
+    /// sequencer home) to copy into the node's runtime directory before
+    /// startup. `None` starts from
     /// the pinned genesis state.
     pub state: Option<PathBuf>,
     /// RPC port selection (default: auto).
@@ -280,17 +277,21 @@ impl TestNode {
             }
         };
 
-        let (config_path, genesis_block_id) =
-            write_node_config(&prepared.lez, &work_dir, port, block_timing)?;
+        let (config_path, genesis_block_id) = write_node_home(
+            &prepared.lez,
+            &prepared.sequencer_binary,
+            &work_dir,
+            block_timing,
+        )?;
         let log_path = work_dir.join("sequencer.log");
         let rpc_url = format!("http://127.0.0.1:{port}");
 
         let mut cmd = Command::new(&prepared.sequencer_binary);
         cmd.current_dir(&work_dir)
-            .arg(&config_path)
-            .arg("--port")
-            .arg(port.to_string())
-            .args(loopback_listen_args(&prepared.sequencer_binary))
+            .args(sequencer_start_args(
+                &work_dir.join(state::SEED_HOME_DIR),
+                port,
+            ))
             .env("RUST_LOG", "info")
             .env(
                 "RISC0_DEV_MODE",
@@ -460,7 +461,6 @@ fn verify_prepared(project: &Project) -> DynResult<StartPrereqs> {
             sequencer_binary.display()
         );
     }
-    ensure_circuits_for_project(project)?;
     Ok(StartPrereqs {
         lez,
         sequencer_binary,
@@ -640,36 +640,26 @@ fn ensure_work_dir_empty(dir: &Path) -> DynResult<()> {
 
 /// Materialise a caller-provided state into the node work dir before the
 /// sequencer first opens it. Accepts:
-/// - a directory containing `rocksdb/` (or a bare database directory):
+/// - a directory holding a stopped node's sequencer home (or `home/`):
 ///   copied verbatim — the node resumes from that exact state;
 /// - a `state seed`-produced directory containing `seed.json`: the seed is
-///   copied and later injected into the node's sequencer config as genesis
-///   `initial_public_accounts` / `initial_private_accounts`, so the node
-///   starts from exactly those accounts and nothing else.
+///   copied and later written into the node's genesis, so the node starts
+///   from exactly those balances and nothing else.
 fn seed_state_dir(state_src: &Path, work_dir: &Path) -> DynResult<()> {
     if !state_src.is_dir() {
         bail!("state directory not found at {}", state_src.display());
     }
-
-    let seed_file = state_src.join(state::SEED_FILE);
-    let has_db = state_src.join("rocksdb").is_dir() || state_src.join("CURRENT").exists();
-
-    if has_db {
-        let src_db = if state_src.join("rocksdb").is_dir() {
-            state_src.join("rocksdb")
-        } else {
-            state_src.to_path_buf()
-        };
-        let dest_db = work_dir.join("rocksdb");
-        return copy_dir_recursive(&src_db, &dest_db).with_context(|| {
+    if let Some(home) = state::find_home(state_src) {
+        let dest = work_dir.join(state::SEED_HOME_DIR);
+        return copy_dir_recursive(&home, &dest).with_context(|| {
             format!(
                 "failed to seed state from {} into {}",
-                src_db.display(),
-                dest_db.display()
+                home.display(),
+                dest.display()
             )
         });
     }
-
+    let seed_file = state_src.join(state::SEED_FILE);
     if seed_file.exists() {
         // Validate now so a malformed seed fails before the node spawns.
         state::load_seed_from_state_dir(state_src)?;
@@ -677,11 +667,12 @@ fn seed_state_dir(state_src: &Path, work_dir: &Path) -> DynResult<()> {
             .with_context(|| format!("failed to copy seed file from {}", seed_file.display()))?;
         return Ok(());
     }
-
     bail!(
-        "{} is neither a database state directory (rocksdb/) nor a seeded state directory \
-         ({}). Produce one with `lgs test-node state seed`.",
+        "{} is neither a sequencer home ({}/) nor a seeded state directory ({}). Produce one \
+         with `lgs test-node state seed`, or start a node with --preserve-work-dir and pass its \
+         work dir.",
         state_src.display(),
+        state::SEED_HOME_DIR,
         state::SEED_FILE
     )
 }
@@ -700,74 +691,44 @@ fn copy_dir_recursive(src: &Path, dest: &Path) -> DynResult<()> {
     Ok(())
 }
 
-/// Block id the LEZ sequencer gives its genesis block (from v0.2.4 the
-/// config no longer says).
+/// Block id the LEZ sequencer gives its genesis block.
 const GENESIS_BLOCK_ID: u64 = 1;
 
-/// Produce the node's sequencer config: the pinned LEZ debug config with
-/// `home` pointed at the node's runtime directory, the port recorded, and
-/// `max_block_size` widened (same rationale as localnet). Returns the config
-/// path and the genesis block id.
-fn write_node_config(
+/// Set up the node's sequencer home under `work_dir` (unless a seeded home
+/// was copied there): LEZ's local network config with the block timing
+/// overrides and, for a genesis seed, the seeded accounts in place of the
+/// config's own. Returns the home's config path and the genesis block id.
+fn write_node_home(
     lez: &Path,
+    sequencer_binary: &Path,
     work_dir: &Path,
-    port: u16,
     block_timing: BlockTimingOverrides,
 ) -> DynResult<(PathBuf, u64)> {
-    let (dest_path, genesis_block_id) = patch_runtime_sequencer_config(lez, work_dir, |obj| {
+    let home = work_dir.join(state::SEED_HOME_DIR);
+    let mut config = localnet_network_config(lez)?;
+    let obj = config
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("LEZ network config is not a JSON object"))?;
+    if let Some(timeout_ms) = block_timing.block_create_timeout_ms {
         obj.insert(
-            "home".to_string(),
-            Value::String(work_dir.display().to_string()),
+            "block_create_timeout".to_string(),
+            Value::String(format!("{timeout_ms}ms")),
         );
-        // Recorded for tooling; the pinned sequencer takes the port via --port.
-        apply_common_runtime_overrides(obj, port);
-        if let Some(timeout_ms) = block_timing.block_create_timeout_ms {
-            obj.insert(
-                "block_create_timeout".to_string(),
-                Value::String(format!("{timeout_ms}ms")),
-            );
-        }
-        if let Some(timeout_ms) = block_timing.retry_pending_blocks_timeout_ms {
-            obj.insert(
-                "retry_pending_blocks_timeout".to_string(),
-                Value::String(format!("{timeout_ms}ms")),
-            );
-        }
-
-        // A test node is one of possibly several sequencers on this host
-        // (other nodes, the project localnet). From LEZ v0.2.4 each one
-        // starts a Prometheus exporter on the config's `metrics_address`
-        // (default 0.0.0.0:9000), so the second to start dies on a bind
-        // error. Test nodes need no metrics; turn the exporter off.
-        let actions_shape =
-            state::GenesisConfigShape::of(obj) == state::GenesisConfigShape::Actions;
-        if actions_shape {
-            obj.insert("metrics_address".to_string(), Value::Null);
-        }
-
-        // Genesis-config seeding: a seed.json placed in the work dir (by
-        // `--state <seeded dir>`) becomes the node's initial accounts, which
-        // the sequencer funds at genesis when no database exists.
-        if let Some(snapshot) = state::load_seed_from_state_dir(work_dir)? {
-            snapshot.apply_to_config(obj)?;
-        }
-
-        // Up to LEZ v0.2.3 the config names the genesis block (`genesis_id`).
-        // v0.2.4 dropped the key in favour of a `genesis` action list and
-        // always starts at block 1.
-        match obj.get("genesis_id") {
-            Some(value) => value
-                .as_u64()
-                .ok_or_else(|| anyhow!("sequencer_config.json has a non-numeric `genesis_id`")),
-            None if actions_shape => Ok(GENESIS_BLOCK_ID),
-            None => Err(anyhow!(
-                "sequencer_config.json has no numeric `genesis_id` (and no `genesis` action \
-                 list, so this is not a LEZ v0.2.4+ config either)"
-            )),
-        }
-    })?;
-
-    Ok((dest_path, genesis_block_id))
+    }
+    if let Some(timeout_ms) = block_timing.retry_pending_blocks_timeout_ms {
+        obj.insert(
+            "retry_pending_blocks_timeout".to_string(),
+            Value::String(format!("{timeout_ms}ms")),
+        );
+    }
+    if let Some(snapshot) = state::load_seed_from_state_dir(work_dir)? {
+        snapshot.apply_to_config(obj)?;
+    }
+    ensure_sequencer_home(sequencer_binary, &home, &config)?;
+    Ok((
+        home.join(crate::lez::SEQUENCER_HOME_CONFIG_FILE),
+        GENESIS_BLOCK_ID,
+    ))
 }
 
 fn write_node_meta(meta: &NodeMeta) -> DynResult<()> {
@@ -897,179 +858,78 @@ pub fn acquire_run_slot(cache_root: &Path, max_parallel: usize) -> DynResult<Run
 mod tests {
     use std::fs;
 
-    use crate::constants::{SEQUENCER_CONFIG_NESTED_REL_PATH, SEQUENCER_CONFIG_REL_PATH};
+    use std::os::unix::fs::PermissionsExt;
+
     use tempfile::tempdir;
 
     use super::*;
 
-    fn runtime_config_path(work: &Path) -> PathBuf {
-        work.join(crate::sequencer_config::RUNTIME_SEQUENCER_CONFIG_FILE)
-    }
-
-    #[test]
-    fn write_node_config_patches_home_port_and_block_size() {
-        let temp = tempdir().unwrap();
-        let lez = temp.path().join("lez");
-        let work = temp.path().join("node");
-        fs::create_dir_all(&work).unwrap();
-        let config_path = lez.join(SEQUENCER_CONFIG_REL_PATH);
-        fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+    /// A LEZ checkout with just the network config, and a fake
+    /// `sequencer_service` whose `setup <home> --config <file> …` copies the
+    /// config into the home, as the real one does.
+    fn fake_lez_and_sequencer(root: &Path) -> (PathBuf, PathBuf) {
+        let lez = root.join("lez");
+        let net = lez.join(crate::lez::SEQUENCER_NETWORK_CONFIG_REL_PATH);
+        fs::create_dir_all(net.parent().unwrap()).unwrap();
         fs::write(
-            &config_path,
-            r#"{ "home": ".", "genesis_id": 1, "port": 3040, "block_create_timeout": "2s", "retry_pending_blocks_timeout": "3s" }"#,
+            &net,
+            r#"{"block_create_timeout":"15s","genesis":{"salt":"11","actions":[{"supply_account":{"recipient":{"identified":{"key":"00aa"}},"balance":1}}]}}"#,
         )
         .unwrap();
-
-        let (dest, genesis) =
-            write_node_config(&lez, &work, 41234, BlockTimingOverrides::default()).unwrap();
-        assert_eq!(genesis, 1);
-        assert_eq!(dest, work.join("sequencer_config.json"));
-
-        let doc: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&dest).unwrap()).unwrap();
-        assert_eq!(doc["home"], serde_json::json!(work.display().to_string()));
-        assert_eq!(doc["port"], serde_json::json!(41234));
-        assert_eq!(doc["max_block_size"], serde_json::json!("8 MiB"));
-        assert_eq!(doc["block_create_timeout"], serde_json::json!("2s"));
-        assert_eq!(doc["retry_pending_blocks_timeout"], serde_json::json!("3s"));
-
-        // The vendored config must be untouched.
-        let src: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
-        assert_eq!(src["home"], serde_json::json!("."));
-        assert_eq!(src["port"], serde_json::json!(3040));
-    }
-
-    #[test]
-    fn write_node_config_accepts_nested_lez_layout() {
-        let temp = tempdir().unwrap();
-        let lez = temp.path().join("lez");
-        let work = temp.path().join("node");
-        fs::create_dir_all(&work).unwrap();
-
-        // Newer LEZ pins moved the repository payload under a `lez/` prefix.
-        // Test-node startup should use the same config probing as localnet.
-        let config_path = lez.join(SEQUENCER_CONFIG_NESTED_REL_PATH);
-        fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        let bin = root.join("sequencer_service");
         fs::write(
-            &config_path,
-            r#"{ "home": ".", "genesis_id": 7, "port": 3040 }"#,
+            &bin,
+            "#!/bin/sh\nmkdir -p \"$2\" && cp \"$4\" \"$2/sequencer_config.json\"\n",
         )
         .unwrap();
-
-        let (dest, genesis) =
-            write_node_config(&lez, &work, 41235, BlockTimingOverrides::default()).unwrap();
-        assert_eq!(genesis, 7);
-
-        let doc: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&dest).unwrap()).unwrap();
-        assert_eq!(doc["home"], serde_json::json!(work.display().to_string()));
-        assert_eq!(doc["port"], serde_json::json!(41235));
-        assert_eq!(doc["max_block_size"], serde_json::json!("8 MiB"));
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        (lez, bin)
     }
 
     #[test]
-    fn write_node_config_leaves_absent_block_timing_keys_absent_by_default() {
+    fn write_node_home_applies_block_timing_and_seed() {
         let temp = tempdir().unwrap();
-        let lez = temp.path().join("lez");
+        let (lez, bin) = fake_lez_and_sequencer(temp.path());
         let work = temp.path().join("node");
         fs::create_dir_all(&work).unwrap();
-        let config_path = lez.join(SEQUENCER_CONFIG_REL_PATH);
-        fs::create_dir_all(config_path.parent().unwrap()).unwrap();
-        fs::write(&config_path, r#"{ "home": ".", "genesis_id": 1 }"#).unwrap();
-
-        let (dest, genesis) =
-            write_node_config(&lez, &work, 41234, BlockTimingOverrides::default()).unwrap();
-        assert_eq!(genesis, 1);
-
-        let doc: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&dest).unwrap()).unwrap();
-        assert!(doc.get("block_create_timeout").is_none());
-        assert!(doc.get("retry_pending_blocks_timeout").is_none());
-    }
-
-    #[test]
-    fn write_node_config_patches_block_timing_overrides_as_milliseconds() {
-        let temp = tempdir().unwrap();
-        let lez = temp.path().join("lez");
-        let work = temp.path().join("node");
-        fs::create_dir_all(&work).unwrap();
-        let config_path = lez.join(SEQUENCER_CONFIG_REL_PATH);
-        fs::create_dir_all(config_path.parent().unwrap()).unwrap();
         fs::write(
-            &config_path,
-            r#"{ "home": ".", "genesis_id": 1, "block_create_timeout": "2s", "retry_pending_blocks_timeout": "3s" }"#,
+            work.join(state::SEED_FILE),
+            serde_json::json!({
+                "format": state::STATE_SNAPSHOT_FORMAT,
+                "public_accounts": [{
+                    "key": "00346980052d24464b9669f2bd0cdec4d441c3ff3b358ffcc9477a5247a096f84c",
+                    "balance": 9
+                }]
+            })
+            .to_string(),
         )
         .unwrap();
-
-        let block_timing = BlockTimingOverrides {
-            block_create_timeout_ms: Some(100),
-            retry_pending_blocks_timeout_ms: Some(250),
-        };
-
-        let (dest, genesis) = write_node_config(&lez, &work, 41234, block_timing).unwrap();
-        assert_eq!(genesis, 1);
-
-        let doc: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&dest).unwrap()).unwrap();
-        assert_eq!(doc["block_create_timeout"], serde_json::json!("100ms"));
+        let timing = BlockTimingOverrides::new().with_block_create_timeout_ms(250);
+        let (config_path, genesis) = write_node_home(&lez, &bin, &work, timing).unwrap();
+        assert_eq!(genesis, GENESIS_BLOCK_ID);
+        assert_eq!(config_path, work.join("home/sequencer_config.json"));
+        let cfg: Value = serde_json::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(cfg["block_create_timeout"], "250ms");
+        let actions = cfg["genesis"]["actions"].as_array().unwrap();
         assert_eq!(
-            doc["retry_pending_blocks_timeout"],
-            serde_json::json!("250ms")
+            actions.len(),
+            1,
+            "seed replaces the sample supply: {actions:?}"
         );
-
-        let src: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
-        assert_eq!(src["block_create_timeout"], serde_json::json!("2s"));
-        assert_eq!(src["retry_pending_blocks_timeout"], serde_json::json!("3s"));
+        assert_eq!(actions[0]["supply_account"]["balance"], 9);
     }
 
     #[test]
-    fn write_node_config_patches_block_timing_min_max_values_as_milliseconds() {
+    fn seed_state_dir_copies_a_sequencer_home() {
         let temp = tempdir().unwrap();
-        let lez = temp.path().join("lez");
-        let work = temp.path().join("node");
+        let src = temp.path().join("old-node");
+        fs::create_dir_all(src.join("home/db")).unwrap();
+        fs::write(src.join("home/sequencer_config.json"), "{}").unwrap();
+        fs::write(src.join("home/db/CURRENT"), "x").unwrap();
+        let work = temp.path().join("work");
         fs::create_dir_all(&work).unwrap();
-        let config_path = lez.join(SEQUENCER_CONFIG_REL_PATH);
-        fs::create_dir_all(config_path.parent().unwrap()).unwrap();
-        fs::write(&config_path, r#"{ "home": ".", "genesis_id": 1 }"#).unwrap();
-
-        let block_timing = BlockTimingOverrides {
-            block_create_timeout_ms: Some(MIN_BLOCK_TIMING_TIMEOUT_MS),
-            retry_pending_blocks_timeout_ms: Some(MAX_BLOCK_TIMING_TIMEOUT_MS),
-        };
-
-        let (dest, genesis) = write_node_config(&lez, &work, 41234, block_timing).unwrap();
-        assert_eq!(genesis, 1);
-
-        let doc: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&dest).unwrap()).unwrap();
-        assert_eq!(doc["block_create_timeout"], serde_json::json!("1ms"));
-        assert_eq!(
-            doc["retry_pending_blocks_timeout"],
-            serde_json::json!("3600000ms")
-        );
-    }
-
-    #[test]
-    fn write_node_config_replaces_existing_runtime_config_after_success() {
-        let temp = tempdir().unwrap();
-        let lez = temp.path().join("lez");
-        let work = temp.path().join("node");
-        fs::create_dir_all(&work).unwrap();
-        let config_path = lez.join(SEQUENCER_CONFIG_REL_PATH);
-        fs::create_dir_all(config_path.parent().unwrap()).unwrap();
-        fs::write(&config_path, r#"{ "home": ".", "genesis_id": 7 }"#).unwrap();
-        fs::write(runtime_config_path(&work), "old config").unwrap();
-
-        let (dest, genesis) =
-            write_node_config(&lez, &work, 41234, BlockTimingOverrides::default()).unwrap();
-        assert_eq!(genesis, 7);
-        assert_eq!(dest, runtime_config_path(&work));
-
-        let doc: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&dest).unwrap()).unwrap();
-        assert_eq!(doc["genesis_id"], serde_json::json!(7));
+        seed_state_dir(&src, &work).unwrap();
+        assert!(work.join("home/db/CURRENT").is_file());
     }
 
     #[test]
@@ -1096,199 +956,6 @@ mod tests {
                 .to_string()
                 .contains("retry_pending_blocks_timeout_ms"),
             "{too_large_err}"
-        );
-    }
-
-    #[test]
-    fn write_node_config_injects_seeded_initial_accounts() {
-        let temp = tempdir().unwrap();
-        let lez = temp.path().join("lez");
-        let work = temp.path().join("node");
-        fs::create_dir_all(&work).unwrap();
-        let config_path = lez.join(SEQUENCER_CONFIG_REL_PATH);
-        fs::create_dir_all(config_path.parent().unwrap()).unwrap();
-        fs::write(&config_path, r#"{ "home": ".", "genesis_id": 1 }"#).unwrap();
-
-        // Place a seed.json as `--state <seeded dir>` would.
-        fs::write(
-            work.join("seed.json"),
-            serde_json::json!({
-                "format": "lgs-state-snapshot/1",
-                "public_accounts": [
-                    { "account_id": "6iArKUXxhUJqS7kCaPNhwMWt3ro71PDyBj7jwAyE2VQV", "balance": 42 }
-                ],
-                "private_accounts": [],
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        let (dest, _) =
-            write_node_config(&lez, &work, 41234, BlockTimingOverrides::default()).unwrap();
-        let doc: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&dest).unwrap()).unwrap();
-        assert_eq!(
-            doc["initial_public_accounts"][0]["account_id"],
-            serde_json::json!("6iArKUXxhUJqS7kCaPNhwMWt3ro71PDyBj7jwAyE2VQV")
-        );
-        assert_eq!(
-            doc["initial_public_accounts"][0]["balance"],
-            serde_json::json!(42)
-        );
-        assert_eq!(
-            doc["initial_private_accounts"],
-            serde_json::json!([]),
-            "private accounts key must be present (empty) so the sequencer skips the \
-             testnet default state"
-        );
-    }
-
-    /// LEZ v0.2.4's debug config: no `genesis_id`, a `genesis` action list,
-    /// and a metrics exporter every sequencer on the host would bind.
-    #[test]
-    fn write_node_config_handles_lez_024_genesis_actions() {
-        let temp = tempdir().unwrap();
-        let lez = temp.path().join("lez");
-        let work = temp.path().join("node");
-        fs::create_dir_all(&work).unwrap();
-        let config_path = lez.join(SEQUENCER_CONFIG_NESTED_REL_PATH);
-        fs::create_dir_all(config_path.parent().unwrap()).unwrap();
-        fs::write(
-            &config_path,
-            r#"{ "home": ".", "genesis": [
-                { "supply_bridge_account": { "balance": 1000000 } },
-                { "supply_account": { "account_id": "CbgR6tj5kWx5oziiFptM7jMvrQeYY3Mzaao6ciuhSr2r", "balance": 10000 } }
-            ] }"#,
-        )
-        .unwrap();
-        fs::write(
-            work.join("seed.json"),
-            serde_json::json!({
-                "format": "lgs-state-snapshot/1",
-                "public_accounts": [
-                    { "account_id": "6iArKUXxhUJqS7kCaPNhwMWt3ro71PDyBj7jwAyE2VQV", "balance": 42 }
-                ],
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        let (dest, genesis) =
-            write_node_config(&lez, &work, 41236, BlockTimingOverrides::default()).unwrap();
-        assert_eq!(genesis, 1);
-
-        let doc: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&dest).unwrap()).unwrap();
-        assert_eq!(doc["metrics_address"], serde_json::Value::Null);
-        assert!(doc.as_object().unwrap().contains_key("metrics_address"));
-        assert_eq!(
-            doc["genesis"],
-            serde_json::json!([
-                { "supply_bridge_account": { "balance": 1000000 } },
-                { "supply_account": { "account_id": "6iArKUXxhUJqS7kCaPNhwMWt3ro71PDyBj7jwAyE2VQV", "balance": 42 } }
-            ])
-        );
-        assert!(doc.get("initial_public_accounts").is_none());
-    }
-
-    #[test]
-    fn write_node_config_requires_genesis_id() {
-        let temp = tempdir().unwrap();
-        let lez = temp.path().join("lez");
-        let work = temp.path().join("node");
-        fs::create_dir_all(&work).unwrap();
-        let config_path = lez.join(SEQUENCER_CONFIG_REL_PATH);
-        fs::create_dir_all(config_path.parent().unwrap()).unwrap();
-        fs::write(&config_path, r#"{ "home": "." }"#).unwrap();
-
-        let err =
-            write_node_config(&lez, &work, 41234, BlockTimingOverrides::default()).unwrap_err();
-        assert!(err.to_string().contains("genesis_id"), "{err}");
-        assert!(
-            !runtime_config_path(&work).exists(),
-            "runtime config must not be written when genesis_id is invalid"
-        );
-    }
-
-    #[test]
-    fn write_node_config_preserves_existing_runtime_config_on_validation_failure() {
-        let temp = tempdir().unwrap();
-        let lez = temp.path().join("lez");
-        let work = temp.path().join("node");
-        fs::create_dir_all(&work).unwrap();
-        let config_path = lez.join(SEQUENCER_CONFIG_REL_PATH);
-        fs::create_dir_all(config_path.parent().unwrap()).unwrap();
-        fs::write(&config_path, r#"{ "home": "." }"#).unwrap();
-        let existing = r#"{"existing":true}"#;
-        fs::write(runtime_config_path(&work), existing).unwrap();
-
-        let err =
-            write_node_config(&lez, &work, 41234, BlockTimingOverrides::default()).unwrap_err();
-        assert!(err.to_string().contains("genesis_id"), "{err}");
-        assert_eq!(
-            fs::read_to_string(runtime_config_path(&work)).unwrap(),
-            existing
-        );
-    }
-
-    #[test]
-    fn write_node_config_rejects_non_numeric_genesis_id_without_writing_runtime_config() {
-        let temp = tempdir().unwrap();
-        let lez = temp.path().join("lez");
-        let work = temp.path().join("node");
-        fs::create_dir_all(&work).unwrap();
-        let config_path = lez.join(SEQUENCER_CONFIG_REL_PATH);
-        fs::create_dir_all(config_path.parent().unwrap()).unwrap();
-        fs::write(&config_path, r#"{ "home": ".", "genesis_id": "1" }"#).unwrap();
-
-        let err =
-            write_node_config(&lez, &work, 41234, BlockTimingOverrides::default()).unwrap_err();
-        assert!(err.to_string().contains("genesis_id"), "{err}");
-        assert!(
-            !runtime_config_path(&work).exists(),
-            "runtime config must not be written when genesis_id is invalid"
-        );
-    }
-
-    #[test]
-    fn write_node_config_rejects_malformed_json() {
-        let temp = tempdir().unwrap();
-        let lez = temp.path().join("lez");
-        let work = temp.path().join("node");
-        fs::create_dir_all(&work).unwrap();
-        let config_path = lez.join(SEQUENCER_CONFIG_REL_PATH);
-        fs::create_dir_all(config_path.parent().unwrap()).unwrap();
-        fs::write(&config_path, "{ not json").unwrap();
-
-        let err =
-            write_node_config(&lez, &work, 41234, BlockTimingOverrides::default()).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("failed to parse sequencer_config.json"),
-            "{err}"
-        );
-        assert!(
-            !runtime_config_path(&work).exists(),
-            "runtime config must not be written when source JSON is malformed"
-        );
-    }
-
-    #[test]
-    fn write_node_config_rejects_non_object_json() {
-        let temp = tempdir().unwrap();
-        let lez = temp.path().join("lez");
-        let work = temp.path().join("node");
-        fs::create_dir_all(&work).unwrap();
-        let config_path = lez.join(SEQUENCER_CONFIG_REL_PATH);
-        fs::create_dir_all(config_path.parent().unwrap()).unwrap();
-        fs::write(&config_path, "[]").unwrap();
-
-        let err =
-            write_node_config(&lez, &work, 41234, BlockTimingOverrides::default()).unwrap_err();
-        assert!(err.to_string().contains("is not a JSON object"), "{err}");
-        assert!(
-            !runtime_config_path(&work).exists(),
-            "runtime config must not be written when source JSON is not an object"
         );
     }
 
@@ -1349,40 +1016,6 @@ mod tests {
         assert!(a.is_dir());
         assert!(b.is_dir());
         assert!(a.starts_with(temp.path().join(TEST_NODES_REL_DIR)));
-    }
-
-    #[test]
-    fn seed_state_dir_copies_rocksdb_layouts() {
-        let temp = tempdir().unwrap();
-
-        // Layout A: state dir containing rocksdb/
-        let src_a = temp.path().join("state-a");
-        fs::create_dir_all(src_a.join("rocksdb/sub")).unwrap();
-        fs::write(src_a.join("rocksdb/CURRENT"), "manifest").unwrap();
-        fs::write(src_a.join("rocksdb/sub/file.sst"), "data").unwrap();
-        let work_a = temp.path().join("node-a");
-        fs::create_dir_all(&work_a).unwrap();
-        seed_state_dir(&src_a, &work_a).unwrap();
-        assert_eq!(
-            fs::read_to_string(work_a.join("rocksdb/CURRENT")).unwrap(),
-            "manifest"
-        );
-        assert_eq!(
-            fs::read_to_string(work_a.join("rocksdb/sub/file.sst")).unwrap(),
-            "data"
-        );
-
-        // Layout B: bare database directory
-        let src_b = temp.path().join("state-b");
-        fs::create_dir_all(&src_b).unwrap();
-        fs::write(src_b.join("CURRENT"), "manifest-b").unwrap();
-        let work_b = temp.path().join("node-b");
-        fs::create_dir_all(&work_b).unwrap();
-        seed_state_dir(&src_b, &work_b).unwrap();
-        assert_eq!(
-            fs::read_to_string(work_b.join("rocksdb/CURRENT")).unwrap(),
-            "manifest-b"
-        );
     }
 
     #[test]

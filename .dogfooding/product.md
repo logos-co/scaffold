@@ -21,8 +21,8 @@ capabilities are exposed as a typed Rust library under `logos_scaffold::api`.
   `src/commands/`. Reference: `docs/commands.md`, `docs/configuration.md`.
 - Project creation and adoption: `new`/`create`, `init`. Templates: `templates/default`
   (bare LEZ), and `--template spel`, which delegates to the pinned `spel init`.
-- Toolchain and build: `setup [--prebuilt]`, `build [project-path] [--prebuilt]
-  [--guest local|docker]`, `build idl [project-path]`, `build client [project-path]`.
+- Toolchain and build: `setup`, `build [project-path] [--guest local|docker]`,
+  `build idl [project-path]` (spel projects).
 - Local sequencer: `localnet start|stop|status|logs|reset`.
 - Deploy and the inner loop: `deploy`, `run` (profiles, hooks, `--watch`, `--reset`).
 - Terminal dashboard over the inner loop: `tui` (status in process; every action key runs the
@@ -78,8 +78,7 @@ one uses `<project>/.scaffold/repos/lez`. The wallet under test is always
 - **Run the real thing.** Localnet, deploy, run and test-node scenarios need a real LEZ
   sequencer executing real transactions. A stub or a scripted JSON-RPC server can be added to
   a real run, but never replaces it.
-- **Install what is missing.** A fresh container has none of r0vm, the circuits release or the
-  LEZ binaries. "Toolchain" below installs them with `curl` and network access to GitHub.
+- **Install what is missing.** A fresh container has neither r0vm nor the LEZ binaries. "Toolchain" below installs them with `curl` and network access to GitHub.
   Once installed they persist in the scaffold cache and in rzup's home, so reuse them.
 - **A failed installer is a routing problem.** `rzup` fails with
   `InvalidCertificate(UnknownIssuer)` behind a TLS-intercepting proxy: fetch the release
@@ -121,7 +120,7 @@ everything once:
    test-node and API features use this project too. Stop localnet before TRPC-007 and
    TNODE-004 step 4.
 4. **A second, fresh project (`dogfood-run`):** RUN-001 onward; RUN-010 in a copy.
-5. **Cheap side projects:** CREATE-004, CREATE-005, BUILD-003, BUILD-006 and TNODE-002 step 1
+5. **Cheap side projects:** CREATE-004, CREATE-005, BUILD-003 and TNODE-002 step 1
    only create a project or stop early; none needs a full build.
 6. **spel project:** SPEL-002, SPEL-003, SPEL-005.
 7. **Basecamp:** BCSETUP-006, BCLAUNCH-005 and BCSETUP-007 anywhere; the rest after
@@ -136,29 +135,26 @@ What a host cannot provide changes the run like this. Say which rows applied in 
 | Host lacks | Do instead | Report as |
 |---|---|---|
 | Docker daemon | Build with `[build].guest = "local"` (BUILD-005). DEPLOY, RUN, RUNNER and TUI run on that build; DEPLOY-007 step 3 checks the docker ranking by hand. | BUILD-002, BUILD-004, SPEL-002: skipped, citing the `guest-reproducibility.yml` and `template-e2e.yml` runs (both take `workflow_dispatch`). SPEL-005: skipped, or run on a Docker-capable host. |
-| A published prebuilt for the pin | Stop BUILD-006 after the fallback line. | BUILD-006: passed for the fallback, verification path not exercised. |
 | Nix, or GitHub access for Nix | BCSETUP-006, BCLAUNCH-005. | Every other basecamp scenario: blocked. |
 | RAM for the basecamp flake, and `cache.nix.logos.co` | BCSETUP-006, BCLAUNCH-005, BCSETUP-007. | BCSETUP-001 and its dependants: blocked. |
 | A graphical session | Start `Xvfb` (see "Basecamp environment"). | — |
 
 ### Toolchain
 - **All areas:** Unix (Linux or macOS), `git`, `rustc`/`cargo` ≥ 1.85, `lsof`, `ps`, `kill`,
-  and `curl` (circuits download). Linux also needs `pkg-config` plus the PCSC headers
+  and `curl`. Linux also needs `pkg-config` plus the PCSC headers
   (Debian/Ubuntu `pkgconf libpcsclite-dev`, Fedora `pkgconf pcsc-lite-devel`, Arch
   `pkgconf pcsclite`), because the LEZ wallet links against libpcsclite. Without them `setup`
   and `new --template spel` fail minutes in with a raw `pcsc-sys` error.
 - **Guest builds (default `docker` mode):** a running Docker or Podman daemon and
-  `cargo-risczero` (`rzup install cargo-risczero 3.0.5`; `rzup install rust` does not provide
+  `cargo-risczero` (`rzup install cargo-risczero 3.1.0`; `rzup install rust` does not provide
   it). Without Docker, see "Run plan" below for what replaces what.
 - **Guest compilation (`build`):** the risc0 Rust toolchain (step 3 below), and for the spel
   template also the risc0 C++ toolchain (step 4).
 - **Real sequencer (localnet, deploy, run, test-node):** `r0vm` at the exact risc0 version in
   the pinned LEZ `Cargo.lock` (steps 1 and 2).
-- **Circuits:** nothing to install by hand. Projects with a `[circuits]` table (every freshly
-  generated one) materialize the pinned release into `.scaffold/circuits` during `setup`,
-  `build`, `build idl`, `localnet` and test-node startup. Set `LOGOS_BLOCKCHAIN_CIRCUITS=<path>`
-  only to override with a local copy, or for an older project without `[circuits]`.
-  `~/.logos-blockchain-circuits/` is not consulted.
+- **Circuits:** nothing to install. LEZ 0.4 links the blockchain circuits as cargo git
+  dependencies (`logos-blockchain-circuits`, pinned in LEZ's `Cargo.lock`), so the sequencer
+  and wallet build fetches them; scaffold has no circuits step or setting.
 - **Dashboard:** `tmux`, to drive and capture `tui` non-interactively.
 - **Basecamp:** see "Basecamp environment" below.
 - **Rust API:** run `cargo doc --no-deps` and `cargo test --doc` from the repo root.
@@ -169,7 +165,7 @@ Provision the real sequencer toolchain once. `$P` is a generated project (CREATE
 
 ```bash
 LEZ=$("$SCAFFOLD_BIN" test-node pins --project "$P" --json | jq -r .lez_checkout)
-grep -A1 'name = "risc0-zkvm"' "$LEZ/Cargo.lock"   # e.g. version = "3.0.5"
+grep -A1 'name = "risc0-zkvm"' "$LEZ/Cargo.lock"   # e.g. version = "3.1.0"
 ```
 
 Before `setup` or `test-node prepare` has cloned LEZ, `$LEZ` does not exist yet. Read the
@@ -180,21 +176,23 @@ version from the LEZ repository at the pin `test-node pins` prints instead.
 take `r0vm` from the release tarball:
 
 ```bash
-VER=3.0.5; TRIPLE=x86_64-unknown-linux-gnu       # aarch64-apple-darwin on macOS
+VER=3.1.0; TRIPLE=x86_64-unknown-linux-gnu       # aarch64-apple-darwin on macOS
 RZUP_HOME="${RISC0_HOME:-$HOME/.risc0}"           # rzup's home, as rzup and scaffold resolve it
 curl -sSL -H "Authorization: Bearer $GH_TOKEN" -o /tmp/cr.tgz \
   "https://github.com/risc0/risc0/releases/download/v$VER/cargo-risczero-$TRIPLE.tgz"
 mkdir -p /tmp/cr && tar xzf /tmp/cr.tgz -C /tmp/cr
 EXT="$RZUP_HOME/extensions/v$VER-cargo-risczero-$TRIPLE"
 mkdir -p "$EXT" && cp /tmp/cr/r0vm "$EXT/r0vm" && chmod +x "$EXT/r0vm"
-"$EXT/r0vm" --version                              # → risc0-r0vm 3.0.5
+"$EXT/r0vm" --version                              # → risc0-r0vm 3.1.0
 ```
 
 Scaffold looks for `<rzup home>/extensions/v<risc0-zkvm-version>-cargo-risczero-<arch>-<os>/r0vm`
 and passes it to the sequencer as `RISC0_SERVER_PATH`. The rzup home is `$RISC0_HOME` when
-set (a relative value is taken from the directory scaffold runs in), else `~/.risc0`. The
-sequencer runs with `RISC0_DEV_MODE=1`, so r0vm executes guests without proving and no GPU
-is needed.
+set (a relative value is taken from the directory scaffold runs in), else `~/.risc0`. With
+`[localnet].risc0_dev_mode = true` (the default) the sequencer runs with `RISC0_DEV_MODE=1`,
+so r0vm executes guests without proving and no GPU is needed. A client that proves (a private
+transaction from a runner or `spel`) must then prove in dev mode too: export
+`RISC0_DEV_MODE=1` (`wallet topup` sets it for itself).
 
 **3. For guest compilation, install the risc0 Rust toolchain.** Without one, `build` fails
 with `Risc Zero Rust toolchain not found. Try running rzup install rust`. If rzup is unusable,
@@ -204,12 +202,12 @@ wins. Take the newest tag: older toolchains fail on guest dependency MSRVs
 (`rustc 1.88.0-dev is not supported by the following packages`).
 
 ```bash
-TCVER=1.91.1   # tag r0.1.91.1; use the newest published
+TCVER=1.94.1   # tag r0.1.94.1; use the newest published
 curl -sSL -H "Authorization: Bearer $GH_TOKEN" -o /tmp/rust-tc.tar.gz \
   "https://github.com/risc0/rust/releases/download/r0.$TCVER/rust-toolchain-$TRIPLE.tar.gz"
 DEST="$RZUP_HOME/toolchains/v$TCVER-rust-$TRIPLE"
 mkdir -p "$DEST" && tar xzf /tmp/rust-tc.tar.gz -C "$DEST"
-"$DEST/bin/rustc" --version                        # → rustc 1.91.1-dev
+"$DEST/bin/rustc" --version                        # → rustc 1.94.1-dev
 ```
 
 **4. For the spel template, also install `cargo-risczero` and the risc0 C++ toolchain.** The
@@ -237,7 +235,7 @@ inside the project.
 ```bash
 "$SCAFFOLD_BIN" test-node prepare --project "$P"            # → "test-node prerequisites ready"
 "$SCAFFOLD_BIN" test-node doctor  --project "$P" --json | jq .ok   # → true
-( cd "$P" && "$SCAFFOLD_BIN" setup )                        # wallet + spel → "setup complete"
+( cd "$P" && "$SCAFFOLD_BIN" setup )                        # sequencer + wallet + spel, project wallet → "setup complete"
 ```
 
 **6. Check the result.** If one of these is missing, fix the step that produces it; do not
@@ -246,7 +244,7 @@ skip the real run.
 ```bash
 "$EXT/r0vm" --version
 ls "$LEZ/target/release/sequencer_service" "$LEZ/target/release/wallet"
-ls "$P"/.scaffold/circuits/pol/verification_key.json
+ls "$P"/.scaffold/wallet/wallet_config.json
 ```
 
 ### Basecamp environment
@@ -258,18 +256,20 @@ ls "$P"/.scaffold/circuits/pol/verification_key.json
   must print `200`. Rewriting the project's input to `git+https://` does not help, because
   the transitive inputs are locked as `github:`. If the probe fails, run BCSETUP-006 and
   BCLAUNCH-005 and report the blocker.
-- **Memory.** Evaluating the basecamp 0.3.0 flake (about 3.3k lock nodes) peaks above about
-  4.8 GB of RAM before any build starts, and running out shows as a bare `SIGKILL` with no
-  error text. `nix build .#app --dry-run` only evaluates, so a `SIGKILL` there confirms it.
-  On a smaller host, reuse basecamp's own CI build instead of evaluating. It is pushed to
-  `https://cache.nix.logos.co/ci`; for 0.3.0 on x86_64-linux:
+- **Memory.** Building basecamp 0.4.2's `#app` (about 1.8k lock nodes) evaluates and
+  builds its bundled-module metadata in one pass; nix peaked at about 7.2 GB of RAM on an
+  8 GB host and was killed. Running out shows as a bare `SIGKILL` with no error text. On a
+  host with less than about 10 GB free, reuse basecamp's own CI build instead of
+  evaluating. It is pushed to `https://cache.nix.logos.co/ci`; for 0.4.2 on
+  x86_64-linux (the `#app` output of the tag's "Build & Release" run, which
+  `lifecycle-test` uses):
 
   ```bash
-  OUT=/nix/store/yf8mbqrxkgw0kjyfgs8f4491rjx9vypz-logos-basecamp-0.3.0
+  OUT=/nix/store/rzl9m753krwx9kd7xk1l54c985hayvfk-logos-basecamp-0.4.2
   nix-store -r "$OUT" --option extra-substituters https://cache.nix.logos.co/ci --option require-sigs false
   CACHE=$("$SCAFFOLD_BIN" doctor --json | jq -r '.checks[] | select(.name=="cache root") | .detail' | cut -d' ' -f1)   # or $LOGOS_SCAFFOLD_CACHE_ROOT
-  mkdir -p "$CACHE/basecamp/bbe5da0e038ef19095690f4164a8ddaab0915821"
-  nix build "$OUT" --out-link "$CACHE/basecamp/bbe5da0e038ef19095690f4164a8ddaab0915821/app-result"
+  mkdir -p "$CACHE/basecamp/12e35064e0342d8be94341efe8768a4fcddb9f19"
+  nix build "$OUT" --out-link "$CACHE/basecamp/12e35064e0342d8be94341efe8768a4fcddb9f19/app-result"
   ```
 
   `basecamp setup` reuses an existing build for an unchanged commit pin, so everything after
@@ -283,20 +283,25 @@ ls "$P"/.scaffold/circuits/pol/verification_key.json
   https://cache.nix.logos.co/public`, but scaffold runs a plain `nix build`, which honours it
   only for a trusted user. Without it a cold `basecamp setup` builds a Qt closure from source.
   Add the substituter and its key to `~/.config/nix/nix.conf` (as a `trusted-users` member),
-  and say which mode any reported duration was measured in.
+  and say which mode any reported duration was measured in. The key changed in November 2026
+  to `public:zaDAOkd+E3cQyFm9J7qejQYd9HoLJc1SJvnk68hNWeI=`. Nix keeps one trusted key per
+  key name, and every Logos key is named `public`, so list the new key **first** if older
+  ones stay in `trusted-public-keys`; otherwise every path is rejected with `not signed by
+  any of the keys in 'trusted-public-keys'` and built from source.
 - **A module project.** Its `flake.nix` exposes `packages.<system>.lgx`, built with
-  `logos-module-builder` 0.3.0. That repo's `templates/minimal-module` (a core module) is the
+  `logos-module-builder` 0.4.0. That repo's `templates/minimal-module` (a core module) is the
   smallest one; add `templates/ui-qml` as a second sub-flake to cover a UI plugin (it has
-  an icon, which BCSETUP-007 needs). Copy them out of a clone of that repo at tag `0.3.0`:
-  `nix flake init -t github:logos-co/logos-module-builder/0.3.0#minimal-module` fails, because
-  the flake exports no templates. Pin the copied template's `logos-module-builder` input to
-  `github:logos-co/logos-module-builder/0.3.0`, since the templates track `main`. Without
+  an icon, which BCSETUP-007 needs). Copy them out of a clone of that repo at tag `0.4.0`
+  (`git archive 0.4.0 templates/minimal-module | tar -x`). Pin the copied template's
+  `logos-module-builder` input to `github:logos-co/logos-module-builder/0.4.0`, since the
+  templates track `main`. Without
   the Logos binary cache the first `nix build .#lgx` compiles the Logos libraries (about 35
   minutes on 4 CPUs). Packages from older tooling do not install. The contract
   is `docs/basecamp-module-requirements.md` (`"$SCAFFOLD_BIN" basecamp docs`).
 - **A graphical session for launch.** With `QT_QPA_PLATFORM=xcb` and no reachable X display,
-  basecamp 0.3.0 aborts at startup (SIGABRT, empty log, no `launch.state`). In a headless
+  basecamp aborts at startup (SIGABRT, empty log, no `launch.state`). In a headless
   container start `Xvfb :<n>` and confirm it with `xdpyinfo` before blaming the launch.
+  For Wayland (BCLAUNCH-001 step 4), headless: `weston --backend=headless --socket=wayland-1`.
   `QT_QPA_PLATFORM=offscreen` starts the app and its modules but cannot be driven. `xdotool`
   and ImageMagick's `import` are enough to open an app tile and screenshot it.
 
@@ -308,20 +313,20 @@ faster):
 |---|---|
 | First `setup` on a cache root (sequencer + wallet + spel) | 40 min |
 | `test-node prepare` alone (sequencer only) | 20–25 min |
-| First `build --guest local` of a project (also installs the template's Rust 1.92.0 through rustup) | 9 min |
+| First `build --guest local` of a project (also installs the template's Rust 1.98.1 through rustup) | 9 min |
 | First docker guest build | pulls a ~1.7 GB image, then several minutes |
 | First `build idl` of a spel project | 5 min |
 | First spel `build` | 5–15 min |
-| `deploy` of the default template (five programs, one per block) | 3 min |
+| `deploy` of the default template (five programs through `spel deploy`) | 1 min |
 | Cold `basecamp setup` without the trusted binary cache | builds a Qt closure |
 
 Everything after the first build on a cache root is seconds to a few minutes, which is why
 the run plan keeps one cache root.
 
 ### Environment variables
-`LOGOS_SCAFFOLD_CACHE_ROOT`, `LOGOS_SCAFFOLD_WALLET_PASSWORD`, `LOGOS_BLOCKCHAIN_CIRCUITS`
-(local circuits override), `LOGOS_SCAFFOLD_QUIET`, `LOGOS_SCAFFOLD_PRINT_OUTPUT`,
-`LOGOS_SCAFFOLD_DEPLOY_PACING_TIMEOUT_MS`, and `RISC0_HOME`.
+`LOGOS_SCAFFOLD_CACHE_ROOT`, `LOGOS_SCAFFOLD_WALLET_PASSWORD` (the project wallet's password;
+unset means an unencrypted dev wallet), `LOGOS_SCAFFOLD_QUIET`, `LOGOS_SCAFFOLD_PRINT_OUTPUT`,
+`RISC0_HOME` and `RISC0_DEV_MODE`.
 
 No credentials are needed. A `GH_TOKEN` helps only to avoid GitHub API rate limits while
 provisioning.
@@ -340,7 +345,7 @@ provisioning.
   `basecamp launch` (scrubs the profile).
 - **Never upload without asking the user:** `report` archives. Redaction is best-effort, so
   list the archive's contents first.
-- **Network:** the code fetches from GitHub (LEZ, spel, circuits, Nix inputs) and from
+- **Network:** the code fetches from GitHub (LEZ, spel and their cargo dependencies, Nix inputs) and from
   Docker Hub (`risczero/risc0-guest-builder`). `new` clones LEZ on first use of a cache root,
   and `setup`, `build` and `run` fetch the pinned repos every time. It does no other outbound calls and has no
   telemetry.
@@ -358,13 +363,15 @@ provisioning.
 - **LEZ:** Logos Execution Zone. It provides the `sequencer_service` and `wallet` binaries
   that scaffold builds from a pinned commit.
 - **spel:** the SPEL framework CLI (`logos-co/spel`). It is vendored per project and used for
-  `program-id`, IDL and client generation, and the spel template.
-- **program_id:** the risc0 image ID of a guest ELF, computed locally by `spel program-id`.
+  `deploy` (every template), IDL generation and the spel template.
+- **program_id:** the on-chain address of a deployed program: `spel deploy` uploads the guest
+  through LEZ's `program_loader` and prints it. Every deploy gets a new one; scaffold records
+  the latest per program in `.scaffold/state/deployments.json`.
 - **Guest build mode:** `docker` (default; reproducible via the pinned
   `risczero/risc0-guest-builder` image) or `local` (host toolchain; not reproducible).
-- **Circuits:** the `logos-blockchain-circuits` release pinned in `[circuits]` and
-  materialized into `.scaffold/circuits`.
 - **Basecamp / lgpm:** the Logos desktop app and its package manager. Scaffold supports
-  basecamp 0.3.0 only, and the basecamp and lgpm pins move as one set.
+  basecamp 0.4.2 only, and the basecamp and lgpm pins move as one set.
+- **Release stack:** the one set of releases a scaffold version supports (LEZ v0.4.1, spel
+  v0.8.1, basecamp 0.4.2); see the README's "Supported releases".
 - **Profile:** an isolated basecamp XDG/HOME tree (`alice`, `bob`, or a custom profile).
 - **Test node:** a disposable sequencer instance for integration tests.

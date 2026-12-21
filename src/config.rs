@@ -1,6 +1,6 @@
 //! Parser and serializer for `scaffold.toml`.
 //!
-//! Schema version 0.2.0 (see `SCAFFOLD_TOML_SCHEMA_VERSION` in `constants.rs`)
+//! Schema version 0.3.0 (see `SCAFFOLD_TOML_SCHEMA_VERSION` in `constants.rs`)
 //! organizes the file into three orthogonal namespaces:
 //!
 //! - `[repos.<name>]` — pinned external git deps. One field shape:
@@ -12,26 +12,24 @@
 //!   they aren't basecamp's property — moved out from `[basecamp.modules.*]`
 //!   in 0.2.0.
 //! - `[<feature>]` — runtime config per feature: `[scaffold]`, `[wallet]`,
-//!   `[framework]`, `[build]`, `[localnet]`, `[circuits]`, `[basecamp]`
+//!   `[framework]`, `[build]`, `[localnet]`, `[basecamp]`
 //!   (launch env and profiles; `port_base` / `port_stride` are reserved).
 //!
-//! Pre-0.2.0 configs (with `[basecamp].pin` / `.source` / `.lgpm_flake`,
-//! `[basecamp.modules.*]`, or `[repos.{lez,spel}].url`) are rejected by
-//! `detect_old_schema` with a targeted error pointing at `init`. The
-//! corresponding rewrite lives in `crate::migrate`.
+//! A 0.2.0 file (the previous release stack) is rejected with a pointer to
+//! `init`, whose migrator (`crate::migrate`) re-pins it; older files are no
+//! longer migrated.
 
 use anyhow::{anyhow, bail, Context};
 use toml_edit::{value, DocumentMut, Item, Table, TableLike};
 
 use crate::constants::{
-    BASECAMP_ATTR, BASECAMP_SOURCE, DEFAULT_FRAMEWORK_IDL_PATH, DEFAULT_FRAMEWORK_IDL_SPEC,
-    DEFAULT_FRAMEWORK_VERSION, FRAMEWORK_KIND_DEFAULT, LEZ_SOURCE, LGPM_ATTR, LGPM_SOURCE,
-    SCAFFOLD_TOML_SCHEMA_VERSION, SPEL_SOURCE,
+    BASECAMP_ATTR, BASECAMP_SOURCE, FRAMEWORK_KIND_DEFAULT, FRAMEWORK_KIND_SPEL, LEZ_SOURCE,
+    LGPM_ATTR, LGPM_SOURCE, SCAFFOLD_TOML_SCHEMA_VERSION, SPEL_SOURCE,
 };
 use crate::model::{
-    BasecampConfig, BasecampProfile, BuildConfig, CircuitsConfig, Config, FrameworkConfig,
-    FrameworkIdlConfig, GuestBuildMode, LocalnetConfig, ModuleEntry, ModuleRole, RepoBuild,
-    RepoRef, RunConfig, RunProfile, WatchConfig,
+    BasecampConfig, BasecampProfile, BuildConfig, Config, FrameworkConfig, GuestBuildMode,
+    LocalnetConfig, ModuleEntry, ModuleRole, RepoBuild, RepoRef, RunConfig, RunProfile,
+    WatchConfig,
 };
 use crate::DynResult;
 
@@ -49,13 +47,22 @@ pub(crate) fn parse_config(text: &str) -> DynResult<Config> {
     let version = read_string(scaffold, "version")
         .ok_or_else(|| anyhow!("invalid scaffold.toml: missing [scaffold].version"))?;
 
-    detect_old_schema(&doc, &version)?;
-
+    if version == crate::migrate::PREVIOUS_SCHEMA_VERSION {
+        bail!(
+            "scaffold.toml uses schema {version:?}, from an older scaffold release stack. \
+             Run `logos-scaffold init` to migrate it to v{SCAFFOLD_TOML_SCHEMA_VERSION} (LEZ {lez}, \
+             spel {spel}, basecamp {basecamp}); existing settings are preserved.",
+            lez = crate::constants::DEFAULT_LEZ.tag,
+            spel = crate::constants::DEFAULT_SPEL.tag,
+            basecamp = crate::constants::DEFAULT_BASECAMP_RELEASE,
+        );
+    }
     if version != SCAFFOLD_TOML_SCHEMA_VERSION {
         bail!(
-            "scaffold.toml has [scaffold].version = {version:?}; this build expects {expected:?}. \
-             Run `logos-scaffold init` to migrate; existing settings are preserved.",
-            expected = SCAFFOLD_TOML_SCHEMA_VERSION,
+            "scaffold.toml has [scaffold].version = {version:?}; this build expects \
+             {SCAFFOLD_TOML_SCHEMA_VERSION:?}. Files older than {previous:?} are no longer \
+             migrated: create a fresh project with `logos-scaffold new`.",
+            previous = crate::migrate::PREVIOUS_SCHEMA_VERSION,
         );
     }
 
@@ -71,10 +78,9 @@ pub(crate) fn parse_config(text: &str) -> DynResult<Config> {
     let modules = parse_modules(&doc)?;
     let basecamp = parse_basecamp_runtime(&doc)?;
     let run = parse_run(&doc)?;
-    let framework = parse_framework(&doc);
+    let framework = parse_framework(&doc)?;
     let build = parse_build(&doc)?;
     let localnet = parse_localnet(&doc)?;
-    let circuits = parse_circuits(&doc)?;
     let wallet_home_dir = doc
         .get("wallet")
         .and_then(Item::as_table)
@@ -89,7 +95,6 @@ pub(crate) fn parse_config(text: &str) -> DynResult<Config> {
         basecamp_repo,
         lgpm_repo,
         wallet_home_dir,
-        circuits,
         framework,
         build,
         localnet,
@@ -255,86 +260,9 @@ fn parse_post_deploy(item: Option<&Item>) -> DynResult<Vec<String>> {
     bail!("invalid scaffold.toml: post_deploy must be a string or array of strings")
 }
 
-/// Per-shape markers returned by `detect_old_schema_markers`. The
-/// user-facing error doesn't enumerate these — they're a structured signal
-/// for tests and any future verbose log path.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct OldSchemaMarkers {
-    pub(crate) version_stale: bool,
-    pub(crate) has_lssa: bool,
-    pub(crate) has_repo_url: bool,
-    pub(crate) has_old_basecamp_keys: bool,
-    pub(crate) has_old_basecamp_modules: bool,
-}
-
-impl OldSchemaMarkers {
-    pub(crate) fn any(&self) -> bool {
-        self.version_stale
-            || self.has_lssa
-            || self.has_repo_url
-            || self.has_old_basecamp_keys
-            || self.has_old_basecamp_modules
-    }
-}
-
-/// Pragmatic detection of pre-0.2.0 schemas. Returns a flag-per-shape so the
-/// caller can decide what (if anything) to surface. `init`'s migrator handles
-/// every variant we detect here, so the user-facing error in
-/// `detect_old_schema` does not enumerate them.
-pub(crate) fn detect_old_schema_markers(doc: &DocumentMut, version: &str) -> OldSchemaMarkers {
-    // Old version stamp. Other version mismatches (prerelease tags, hand-edits)
-    // are caught downstream in `parse_config` with a more specific "this build
-    // expects X" message; `init`'s migrator bumps the version regardless of
-    // origin.
-    let mut m = OldSchemaMarkers {
-        version_stale: version != SCAFFOLD_TOML_SCHEMA_VERSION
-            && (version.starts_with("0.1.") || version == "0.1" || version == "0.0"),
-        ..OldSchemaMarkers::default()
-    };
-
-    let repos_table = doc.get("repos").and_then(Item::as_table);
-    // [repos.lssa] — pre-spel-era alias for [repos.lez].
-    m.has_lssa = repos_table.is_some_and(|t| t.get("lssa").is_some());
-    // [repos.{lez,spel}].url — dropped in 0.2.0; source is the single field.
-    m.has_repo_url = ["lez", "spel"].iter().any(|name| {
-        repos_table
-            .and_then(|t| t.get(name).and_then(Item::as_table))
-            .is_some_and(|tbl| tbl.get("url").is_some())
-    });
-    let basecamp_table = doc.get("basecamp").and_then(Item::as_table);
-    // Old [basecamp] shape: pin / source / lgpm_flake at the root.
-    m.has_old_basecamp_keys = basecamp_table.is_some_and(|t| {
-        ["pin", "source", "lgpm_flake"]
-            .iter()
-            .any(|k| t.get(k).is_some())
-    });
-    // [basecamp.modules.*] — moved to [modules.*].
-    m.has_old_basecamp_modules = basecamp_table
-        .and_then(|t| t.get("modules").and_then(Item::as_table))
-        .is_some_and(|m| m.iter().next().is_some());
-
-    m
-}
-
-/// Reject pre-0.2.0 schemas with a one-line, action-only error pointing at
-/// `init`. The migrator handles every variant we detect, so the user only
-/// needs to know that a migration is required — not which specific shape
-/// tripped the check.
-fn detect_old_schema(doc: &DocumentMut, version: &str) -> DynResult<()> {
-    if !detect_old_schema_markers(doc, version).any() {
-        return Ok(());
-    }
-    bail!(
-        "scaffold.toml uses an old schema. \
-         Run `logos-scaffold init` to migrate to v{SCAFFOLD_TOML_SCHEMA_VERSION}; \
-         existing settings are preserved."
-    );
-}
-
 fn parse_repo_ref(doc: &DocumentMut, name: &str) -> DynResult<Option<RepoRef>> {
-    // [repos.<name>] is the canonical key. Pre-spel-era configs that used
-    // [repos.lssa] are rejected upstream in `detect_old_schema` so users are
-    // pushed through `init` for the rename — no alias acceptance here.
+    // [repos.<name>] is the canonical key; the pre-0.2.0 `[repos.lssa]` alias
+    // is not read (such files are refused by version before this runs).
     let Some(table) = doc
         .get("repos")
         .and_then(Item::as_table)
@@ -619,32 +547,19 @@ fn validate_env_var_name(name: &str, context: &str) -> DynResult<()> {
     Ok(())
 }
 
-fn parse_framework(doc: &DocumentMut) -> FrameworkConfig {
+fn parse_framework(doc: &DocumentMut) -> DynResult<FrameworkConfig> {
     let table = doc.get("framework").and_then(Item::as_table);
     let kind = table
         .and_then(|t| read_string(t, "kind"))
         .unwrap_or_else(|| FRAMEWORK_KIND_DEFAULT.to_string());
-    let version = table
-        .and_then(|t| read_string(t, "version"))
-        .unwrap_or_else(|| DEFAULT_FRAMEWORK_VERSION.to_string());
-    let idl_table = doc
-        .get("framework")
-        .and_then(|f| f.as_table())
-        .and_then(|t| t.get("idl").and_then(Item::as_table));
-    let idl_spec = idl_table
-        .and_then(|t| read_string(t, "spec"))
-        .unwrap_or_else(|| DEFAULT_FRAMEWORK_IDL_SPEC.to_string());
-    let idl_path = idl_table
-        .and_then(|t| read_string(t, "path"))
-        .unwrap_or_else(|| DEFAULT_FRAMEWORK_IDL_PATH.to_string());
-    FrameworkConfig {
-        kind,
-        version,
-        idl: FrameworkIdlConfig {
-            spec: idl_spec,
-            path: idl_path,
-        },
+    if kind != FRAMEWORK_KIND_DEFAULT && kind != FRAMEWORK_KIND_SPEL {
+        bail!(
+            "invalid scaffold.toml: [framework].kind = {kind:?} is not supported; expected \
+             {FRAMEWORK_KIND_DEFAULT:?} or {FRAMEWORK_KIND_SPEL:?}. Projects from the retired \
+             `lez-framework` template need porting to a `--template spel` project."
+        );
     }
+    Ok(FrameworkConfig { kind })
 }
 
 /// `[build]` is optional and every key has a default, so a config written
@@ -720,58 +635,6 @@ fn parse_localnet(doc: &DocumentMut) -> DynResult<LocalnetConfig> {
     Ok(cfg)
 }
 
-fn parse_circuits(doc: &DocumentMut) -> DynResult<CircuitsConfig> {
-    let Some(table) = doc.get("circuits").and_then(Item::as_table) else {
-        return Ok(CircuitsConfig::default());
-    };
-
-    let version = read_string(table, "version")
-        .ok_or_else(|| anyhow!("invalid scaffold.toml: missing [circuits].version"))?;
-    let url_template = read_string(table, "url_template");
-    let install_dir =
-        read_string(table, "install_dir").unwrap_or_else(|| ".scaffold/circuits".to_string());
-
-    check_toml_value("circuits.version", &version)?;
-    if let Some(template) = &url_template {
-        check_toml_value("circuits.url_template", template)?;
-        check_circuits_url_template(template)?;
-    }
-    check_toml_value("circuits.install_dir", &install_dir)?;
-    // A relative `install_dir` is joined onto the project root (an absolute one
-    // is used as-is — see `circuits_install_dir`) and handed to `create_dir_all`
-    // + tarball extraction; a `..` component would let the config write outside
-    // the project. Reject parent-dir traversal.
-    if std::path::Path::new(&install_dir)
-        .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        bail!(
-            "invalid scaffold.toml: [circuits].install_dir must not contain `..` \
-             components (would escape the project root): {install_dir:?}"
-        );
-    }
-
-    Ok(CircuitsConfig {
-        version,
-        url_template,
-        install_dir,
-    })
-}
-
-fn check_circuits_url_template(template: &str) -> DynResult<()> {
-    let scheme = template
-        .split_once("://")
-        .map(|(scheme, _)| scheme)
-        .unwrap_or_default();
-    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-        bail!(
-            "invalid scaffold.toml: [circuits].url_template must use http:// or https://: \
-             {template:?}"
-        );
-    }
-    Ok(())
-}
-
 fn read_string(table: &dyn TableLike, key: &str) -> Option<String> {
     table
         .get(key)
@@ -828,21 +691,10 @@ pub(crate) fn serialize_config(cfg: &Config) -> DynResult<String> {
     let wallet = doc.entry("wallet").or_insert(Item::Table(Table::new()));
     wallet.as_table_mut().expect("wallet table")["home_dir"] = value(&cfg.wallet_home_dir);
 
-    // [framework] / [framework.idl]
+    // [framework]
     check_toml_value("framework.kind", &cfg.framework.kind)?;
-    check_toml_value("framework.version", &cfg.framework.version)?;
-    check_toml_value("framework.idl.spec", &cfg.framework.idl.spec)?;
-    check_toml_value("framework.idl.path", &cfg.framework.idl.path)?;
     let framework = doc.entry("framework").or_insert(Item::Table(Table::new()));
-    let framework_table = framework.as_table_mut().expect("framework table");
-    framework_table["kind"] = value(&cfg.framework.kind);
-    framework_table["version"] = value(&cfg.framework.version);
-    let idl = framework_table
-        .entry("idl")
-        .or_insert(Item::Table(Table::new()));
-    let idl_table = idl.as_table_mut().expect("idl table");
-    idl_table["spec"] = value(&cfg.framework.idl.spec);
-    idl_table["path"] = value(&cfg.framework.idl.path);
+    framework.as_table_mut().expect("framework table")["kind"] = value(&cfg.framework.kind);
 
     // [build] — omitted entirely at defaults, so freshly created projects
     // stay byte-identical to what they were before the section existed.
@@ -861,23 +713,6 @@ pub(crate) fn serialize_config(cfg: &Config) -> DynResult<String> {
     let localnet_table = localnet.as_table_mut().expect("localnet table");
     localnet_table["port"] = value(i64::from(cfg.localnet.port));
     localnet_table["risc0_dev_mode"] = value(cfg.localnet.risc0_dev_mode);
-
-    // [circuits]
-    check_toml_value("circuits.version", &cfg.circuits.version)?;
-    if let Some(template) = &cfg.circuits.url_template {
-        check_toml_value("circuits.url_template", template)?;
-        check_circuits_url_template(template)?;
-    }
-    check_toml_value("circuits.install_dir", &cfg.circuits.install_dir)?;
-    let circuits = doc.entry("circuits").or_insert(Item::Table(Table::new()));
-    let circuits_table = circuits.as_table_mut().expect("circuits table");
-    circuits_table["version"] = value(&cfg.circuits.version);
-    if let Some(template) = &cfg.circuits.url_template {
-        circuits_table["url_template"] = value(template);
-    }
-    if cfg.circuits.install_dir != CircuitsConfig::default().install_dir {
-        circuits_table["install_dir"] = value(&cfg.circuits.install_dir);
-    }
 
     // [basecamp]
     if let Some(bc) = &cfg.basecamp {
@@ -1191,14 +1026,8 @@ pub(crate) fn default_config(framework_kind: &str) -> Config {
         basecamp_repo: Some(default_basecamp_repo(DEFAULT_BASECAMP_PIN)),
         lgpm_repo: Some(default_lgpm_repo(DEFAULT_LGPM_PIN)),
         wallet_home_dir: ".scaffold/wallet".to_string(),
-        circuits: CircuitsConfig::default(),
         framework: FrameworkConfig {
             kind: framework_kind.to_string(),
-            version: DEFAULT_FRAMEWORK_VERSION.to_string(),
-            idl: FrameworkIdlConfig {
-                spec: DEFAULT_FRAMEWORK_IDL_SPEC.to_string(),
-                path: DEFAULT_FRAMEWORK_IDL_PATH.to_string(),
-            },
         },
         build: BuildConfig::default(),
         localnet: LocalnetConfig::default(),
@@ -1263,18 +1092,16 @@ pub(crate) fn default_lgpm_repo(pin: &str) -> RepoRef {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::constants::{
-        DEFAULT_BASECAMP_PIN, DEFAULT_CIRCUITS_VERSION, DEFAULT_LEZ, DEFAULT_LGPM_PIN, DEFAULT_SPEL,
-    };
+    use crate::constants::{DEFAULT_BASECAMP_PIN, DEFAULT_LEZ, DEFAULT_LGPM_PIN, DEFAULT_SPEL};
 
     fn base_config() -> Config {
-        parse_config(&minimal_v0_2_0()).expect("parse minimal v0.2.0")
+        parse_config(&minimal_current()).expect("parse minimal v0.2.0")
     }
 
-    fn minimal_v0_2_0() -> String {
+    fn minimal_current() -> String {
         format!(
             r#"[scaffold]
-version = "0.2.0"
+version = "0.3.0"
 
 [repos.lez]
 source = "{lez_src}"
@@ -1307,8 +1134,8 @@ risc0_dev_mode = true
     }
 
     #[test]
-    fn parses_minimal_v0_2_0() {
-        let cfg = parse_config(&minimal_v0_2_0()).expect("parse");
+    fn parses_minimal_current() {
+        let cfg = parse_config(&minimal_current()).expect("parse");
         assert_eq!(cfg.version, SCAFFOLD_TOML_SCHEMA_VERSION);
         assert_eq!(cfg.lez.source, LEZ_SOURCE);
         assert_eq!(cfg.lez.pin, DEFAULT_LEZ.sha);
@@ -1319,16 +1146,13 @@ risc0_dev_mode = true
         assert!(cfg.lgpm_repo.is_none());
         assert!(cfg.modules.is_empty());
         assert!(cfg.basecamp.is_none());
-        assert_eq!(cfg.circuits.version, DEFAULT_CIRCUITS_VERSION);
-        assert_eq!(cfg.circuits.install_dir, ".scaffold/circuits");
-        assert_eq!(cfg.circuits.url_template, None);
     }
 
     /// A config written before `[build]` existed must keep parsing and land
     /// on the default (deterministic, `docker`) strategy.
     #[test]
     fn build_section_is_optional_and_defaults_to_docker() {
-        let cfg = parse_config(&minimal_v0_2_0()).expect("parse");
+        let cfg = parse_config(&minimal_current()).expect("parse");
         assert_eq!(cfg.build, BuildConfig::default());
         assert_eq!(cfg.build.guest, GuestBuildMode::Docker);
         assert_eq!(
@@ -1339,7 +1163,7 @@ risc0_dev_mode = true
 
     #[test]
     fn parses_build_section() {
-        let toml = minimal_v0_2_0()
+        let toml = minimal_current()
             + r#"
 [build]
 guest = "local"
@@ -1352,7 +1176,7 @@ risc0_docker_tag = "r0.1.91.1"
 
     #[test]
     fn build_guest_rejects_unknown_mode() {
-        let toml = minimal_v0_2_0()
+        let toml = minimal_current()
             + r#"
 [build]
 guest = "podman"
@@ -1366,7 +1190,7 @@ guest = "podman"
 
     #[test]
     fn build_docker_tag_rejects_non_tag_characters() {
-        let toml = minimal_v0_2_0()
+        let toml = minimal_current()
             + r#"
 [build]
 risc0_docker_tag = "r0.1.91.1 && rm -rf /"
@@ -1442,99 +1266,8 @@ risc0_docker_tag = "r0.1.91.1 && rm -rf /"
     }
 
     #[test]
-    fn parses_circuits_section() {
-        let toml = minimal_v0_2_0()
-            + r#"
-[circuits]
-version = "9.9.9"
-url_template = "https://example.invalid/circuits-v{version}-{triple}.tar.gz"
-install_dir = "vendor/circuits"
-"#;
-        let cfg = parse_config(&toml).expect("parse");
-        assert_eq!(cfg.circuits.version, "9.9.9");
-        assert_eq!(
-            cfg.circuits.url_template.as_deref(),
-            Some("https://example.invalid/circuits-v{version}-{triple}.tar.gz")
-        );
-        assert_eq!(cfg.circuits.install_dir, "vendor/circuits");
-    }
-
-    #[test]
-    fn circuits_install_dir_rejects_parent_dir_traversal() {
-        // `install_dir` is create_dir_all'd + extracted into; a `..` component
-        // would escape the project root when joined.
-        let toml = minimal_v0_2_0()
-            + r#"
-[circuits]
-version = "9.9.9"
-install_dir = "../../etc/evil"
-"#;
-        let err = parse_config(&toml).unwrap_err();
-        let msg = err.to_string();
-        assert!(msg.contains("install_dir"), "{msg}");
-        assert!(msg.contains(".."), "{msg}");
-    }
-
-    #[test]
-    fn circuits_url_template_rejects_non_http_schemes() {
-        for template in [
-            "file:///tmp/circuits-{version}-{triple}.tar.gz",
-            "ftp://example.invalid/circuits-{version}-{triple}.tar.gz",
-            "example.invalid/circuits-{version}-{triple}.tar.gz",
-        ] {
-            let toml = minimal_v0_2_0()
-                + &format!("[circuits]\nversion = \"9.9.9\"\nurl_template = {template:?}\n");
-            let err = parse_config(&toml).unwrap_err();
-            let msg = err.to_string();
-            assert!(msg.contains("url_template"), "{msg}");
-            assert!(msg.contains("http:// or https://"), "{msg}");
-        }
-    }
-
-    #[test]
-    fn circuits_url_template_accepts_http_and_https_case_insensitively() {
-        for template in [
-            "http://example.invalid/circuits-{version}-{triple}.tar.gz",
-            "HTTPS://example.invalid/circuits-{version}-{triple}.tar.gz",
-        ] {
-            let toml = minimal_v0_2_0()
-                + &format!("[circuits]\nversion = \"9.9.9\"\nurl_template = {template:?}\n");
-            parse_config(&toml).expect("http(s) template should parse");
-        }
-    }
-
-    #[test]
-    fn circuits_section_requires_version_when_present() {
-        let toml = minimal_v0_2_0() + "[circuits]\ninstall_dir = \"vendor/circuits\"\n";
-        let err = parse_config(&toml).unwrap_err();
-        assert!(err.to_string().contains("[circuits].version"), "{err}");
-    }
-
-    #[test]
-    fn circuits_round_trips_through_serialize() {
-        let toml = minimal_v0_2_0()
-            + r#"
-[circuits]
-version = "9.9.9"
-url_template = "https://example.invalid/circuits-v{version}-{triple}.tar.gz"
-install_dir = "vendor/circuits"
-"#;
-        let cfg1 = parse_config(&toml).expect("parse");
-        let serialized = serialize_config(&cfg1).expect("serialize");
-        assert!(serialized.contains("[circuits]"), "{serialized}");
-        assert!(serialized.contains("version = \"9.9.9\""), "{serialized}");
-        assert!(
-            serialized.contains("install_dir = \"vendor/circuits\""),
-            "{serialized}"
-        );
-        let cfg2 = parse_config(&serialized).expect("re-parse");
-        assert_eq!(cfg2.circuits.version, "9.9.9");
-        assert_eq!(cfg2.circuits.install_dir, "vendor/circuits");
-    }
-
-    #[test]
     fn parses_repos_basecamp_with_nix_flake() {
-        let toml = minimal_v0_2_0()
+        let toml = minimal_current()
             + &format!(
                 r#"
 [repos.basecamp]
@@ -1562,7 +1295,7 @@ attr = "cli"
 
     #[test]
     fn repos_basecamp_attr_per_platform_map_parses_resolves_and_round_trips() {
-        let toml = minimal_v0_2_0()
+        let toml = minimal_current()
             + &format!(
                 r#"
 [repos.basecamp]
@@ -1601,7 +1334,7 @@ x86_64-linux = "app"
     fn repos_basecamp_attr_map_rejects_control_char_system_key() {
         // A quoted TOML key carrying a control char must be rejected at parse
         // so it can't corrupt the line-oriented serializer on the next save.
-        let toml = minimal_v0_2_0()
+        let toml = minimal_current()
             + &format!(
                 "\n[repos.basecamp]\nsource = \"{}\"\npin = \"{}\"\nbuild = \"nix-flake\"\n",
                 BASECAMP_SOURCE, DEFAULT_BASECAMP_PIN,
@@ -1613,7 +1346,7 @@ x86_64-linux = "app"
 
     #[test]
     fn parses_basecamp_launch_env_sections() {
-        let toml = minimal_v0_2_0()
+        let toml = minimal_current()
             + r#"
 [basecamp.env]
 QT_DEBUG_PLUGINS = "1"
@@ -1663,7 +1396,7 @@ LOGOS_STORAGE_API_PORT = "8082"
     fn parses_basecamp_launch_env_inline_tables() {
         // Inline tables are the same TOML data as `[basecamp.env]` headers and
         // used to be dropped without a word, so a launch silently lacked them.
-        let toml = minimal_v0_2_0()
+        let toml = minimal_current()
             + r#"
 [basecamp]
 env = { QT_DEBUG_PLUGINS = "1" }
@@ -1725,8 +1458,10 @@ FOO = "1"
 "#;
         let docs = spellings
             .iter()
-            .map(|extra| minimal_v0_2_0() + extra)
-            .chain(std::iter::once(root_inline.to_string() + &minimal_v0_2_0()));
+            .map(|extra| minimal_current() + extra)
+            .chain(std::iter::once(
+                root_inline.to_string() + &minimal_current(),
+            ));
         for extra in docs {
             let cfg =
                 parse_config(&extra).unwrap_or_else(|e| panic!("parse failed for {extra}: {e}"));
@@ -1749,7 +1484,7 @@ FOO = "1"
         let toml = r#"basecamp = { port_base = 9000, env = { FOO = "1" } }
 "#
         .to_string()
-            + &minimal_v0_2_0();
+            + &minimal_current();
         let bc = parse_config(&toml)
             .expect("parse")
             .basecamp
@@ -1760,7 +1495,7 @@ FOO = "1"
 
     #[test]
     fn rejects_a_basecamp_profile_that_is_not_a_table() {
-        let toml = minimal_v0_2_0()
+        let toml = minimal_current()
             + r#"
 [basecamp.profiles]
 alice = "x"
@@ -1777,7 +1512,7 @@ alice = "x"
     fn basecamp_env_append_drops_empty_lists() {
         // An empty list is a launch-time no-op; it must not be captured (so
         // `[basecamp]` stays empty here and nothing round-trips back).
-        let toml = minimal_v0_2_0() + "[basecamp.env_append]\nQT_PLUGIN_PATH = []\n";
+        let toml = minimal_current() + "[basecamp.env_append]\nQT_PLUGIN_PATH = []\n";
         let cfg = parse_config(&toml).expect("parse");
         assert!(
             cfg.basecamp.is_none(),
@@ -1788,7 +1523,7 @@ alice = "x"
 
     #[test]
     fn basecamp_launch_env_round_trips_through_serialize() {
-        let toml = minimal_v0_2_0()
+        let toml = minimal_current()
             + r#"
 [basecamp.env]
 QT_DEBUG_PLUGINS = "1"
@@ -1825,7 +1560,7 @@ LOGOS_STORAGE_API_PORT = "8081"
         // A custom profile name (not alice/bob) carrying `env` plus all three
         // per-profile scalars parses, exposes them, and survives serialize ->
         // parse so `save_project_config` never drops them.
-        let toml = minimal_v0_2_0()
+        let toml = minimal_current()
             + r#"
 [basecamp.profiles.carol]
 env_file = ".scaffold/carol.env"
@@ -1868,7 +1603,7 @@ LOGOS_STORAGE_API_PORT = "8083"
         // Setting just [basecamp.env] (default ports) must NOT churn in
         // default port_base/port_stride, and must never serialize them as
         // dotted `basecamp.port_base = …` keys. Only [basecamp.env] renders.
-        let toml = minimal_v0_2_0() + "[basecamp.env]\nQT_DEBUG_PLUGINS = \"1\"\n";
+        let toml = minimal_current() + "[basecamp.env]\nQT_DEBUG_PLUGINS = \"1\"\n";
         let cfg = parse_config(&toml).expect("parse");
         let serialized = serialize_config(&cfg).expect("serialize");
         assert!(
@@ -1893,7 +1628,7 @@ LOGOS_STORAGE_API_PORT = "8083"
     fn basecamp_non_default_ports_serialize_as_explicit_table() {
         // When a port differs from the default it is written under an explicit
         // [basecamp] header (not dotted), even alongside [basecamp.env].
-        let toml = minimal_v0_2_0()
+        let toml = minimal_current()
             + "[basecamp]\nport_base = 50000\n\n[basecamp.env]\nQT_DEBUG_PLUGINS = \"1\"\n";
         let cfg = parse_config(&toml).expect("parse");
         let serialized = serialize_config(&cfg).expect("serialize");
@@ -1918,7 +1653,7 @@ LOGOS_STORAGE_API_PORT = "8083"
     fn basecamp_env_append_rejects_empty_string_entry() {
         // An empty path segment (`LD_LIBRARY_PATH=:`) silently injects CWD into
         // search paths — reject it at parse.
-        let toml = minimal_v0_2_0() + "[basecamp.env_append]\nLD_LIBRARY_PATH = [\"\"]\n";
+        let toml = minimal_current() + "[basecamp.env_append]\nLD_LIBRARY_PATH = [\"\"]\n";
         let err = parse_config(&toml).unwrap_err();
         assert!(err.to_string().contains("must not be empty"), "{err}");
     }
@@ -1926,12 +1661,12 @@ LOGOS_STORAGE_API_PORT = "8083"
     #[test]
     fn basecamp_env_rejects_invalid_var_name() {
         // `=` in an env var name would only surface as an opaque exec failure.
-        let toml = minimal_v0_2_0() + "[basecamp.env]\n\"FOO=BAR\" = \"1\"\n";
+        let toml = minimal_current() + "[basecamp.env]\n\"FOO=BAR\" = \"1\"\n";
         let err = parse_config(&toml).unwrap_err();
         assert!(err.to_string().contains("must not contain `=`"), "{err}");
 
         // Empty env var name is rejected too.
-        let toml2 = minimal_v0_2_0() + "[basecamp.profiles.alice.env]\n\"\" = \"1\"\n";
+        let toml2 = minimal_current() + "[basecamp.profiles.alice.env]\n\"\" = \"1\"\n";
         let err2 = parse_config(&toml2).unwrap_err();
         assert!(err2.to_string().contains("must not be empty"), "{err2}");
     }
@@ -1941,7 +1676,7 @@ LOGOS_STORAGE_API_PORT = "8083"
         // Profile names aren't validated at parse, so a quoted key with a
         // control char parses — but it must be rejected before it can corrupt
         // the serializer, like every other emitted name key.
-        let toml = minimal_v0_2_0() + "[basecamp.profiles.\"bad\\nname\".env]\nFOO = \"1\"\n";
+        let toml = minimal_current() + "[basecamp.profiles.\"bad\\nname\".env]\nFOO = \"1\"\n";
         let cfg = parse_config(&toml).expect("parse accepts the unchecked profile name");
         let err = serialize_config(&cfg).expect_err("serialize must reject the control-char name");
         assert!(
@@ -1952,7 +1687,7 @@ LOGOS_STORAGE_API_PORT = "8083"
 
     #[test]
     fn parses_modules_section() {
-        let toml = minimal_v0_2_0()
+        let toml = minimal_current()
             + r#"
 [modules.tictactoe]
 flake = "path:./tictactoe"
@@ -1973,7 +1708,7 @@ role = "dependency"
 
     #[test]
     fn module_standalone_app_parses_and_round_trips() {
-        let toml = minimal_v0_2_0()
+        let toml = minimal_current()
             + r#"
 [modules.swap_ui]
 flake = "path:./swap-ui#lgx"
@@ -2016,57 +1751,18 @@ role = "project"
     }
 
     #[test]
-    fn rejects_basecamp_pin_field_with_init_hint() {
-        let toml = minimal_v0_2_0()
-            + r#"
-[basecamp]
-pin = "deadbeef"
-source = "https://example/basecamp"
-"#;
+    fn rejects_old_versions_and_points_0_2_0_at_init() {
+        let toml = minimal_current().replace("version = \"0.3.0\"", "version = \"0.1.1\"");
         let err = parse_config(&toml).unwrap_err();
-        assert!(err.to_string().contains("logos-scaffold init"), "{err}");
-        let doc: DocumentMut = toml.parse().expect("re-parse for markers");
-        let markers = detect_old_schema_markers(&doc, "0.2.0");
-        assert!(markers.has_old_basecamp_keys, "{markers:?}");
-    }
-
-    #[test]
-    fn rejects_basecamp_modules_legacy_with_init_hint() {
-        let toml = minimal_v0_2_0()
-            + r#"
-[basecamp.modules.foo]
-flake = "path:./foo"
-role = "project"
-"#;
-        let err = parse_config(&toml).unwrap_err();
-        assert!(err.to_string().contains("logos-scaffold init"), "{err}");
-        let doc: DocumentMut = toml.parse().expect("re-parse for markers");
-        let markers = detect_old_schema_markers(&doc, "0.2.0");
-        assert!(markers.has_old_basecamp_modules, "{markers:?}");
-    }
-
-    #[test]
-    fn rejects_repos_lez_url_field_with_init_hint() {
-        let mut toml = minimal_v0_2_0();
-        // Inject `url = "..."` into [repos.lez].
-        toml = toml.replace(
-            "[repos.lez]\nsource",
-            "[repos.lez]\nurl = \"https://example/lez.git\"\nsource",
-        );
-        let err = parse_config(&toml).unwrap_err();
-        assert!(err.to_string().contains("logos-scaffold init"), "{err}");
-    }
-
-    #[test]
-    fn rejects_pre_v0_2_0_version() {
-        let toml = minimal_v0_2_0().replace("version = \"0.2.0\"", "version = \"0.1.1\"");
+        assert!(err.to_string().contains("logos-scaffold new"), "{err}");
+        let toml = minimal_current().replace("version = \"0.3.0\"", "version = \"0.2.0\"");
         let err = parse_config(&toml).unwrap_err();
         assert!(err.to_string().contains("logos-scaffold init"), "{err}");
     }
 
     #[test]
     fn round_trips_through_serialize() {
-        let cfg1 = parse_config(&minimal_v0_2_0()).expect("parse");
+        let cfg1 = parse_config(&minimal_current()).expect("parse");
         let serialized = serialize_config(&cfg1).expect("serialize");
         let cfg2 = parse_config(&serialized).expect("re-parse");
         assert_eq!(cfg2.version, cfg1.version);
@@ -2077,7 +1773,7 @@ role = "project"
 
     #[test]
     fn serialize_omits_default_build_and_empty_optional_fields() {
-        let cfg = parse_config(&minimal_v0_2_0()).expect("parse");
+        let cfg = parse_config(&minimal_current()).expect("parse");
         let serialized = serialize_config(&cfg).expect("serialize");
         // [repos.lez] is cargo-built with no attr/path; nothing besides
         // source and pin should appear.
@@ -2091,7 +1787,7 @@ role = "project"
 
     #[test]
     fn serialize_emits_path_when_set() {
-        let mut cfg = parse_config(&minimal_v0_2_0()).expect("parse");
+        let mut cfg = parse_config(&minimal_current()).expect("parse");
         cfg.lez.path = "/abs/lez".to_string();
         let serialized = serialize_config(&cfg).expect("serialize");
         assert!(serialized.contains("path = \"/abs/lez\""), "{serialized}");
@@ -2099,7 +1795,7 @@ role = "project"
 
     #[test]
     fn serialize_emits_no_url_field_anywhere() {
-        let cfg = parse_config(&minimal_v0_2_0()).expect("parse");
+        let cfg = parse_config(&minimal_current()).expect("parse");
         let serialized = serialize_config(&cfg).expect("serialize");
         assert!(
             !serialized.contains("url ="),
@@ -2113,18 +1809,8 @@ role = "project"
     }
 
     #[test]
-    fn rejects_legacy_repos_lssa_section() {
-        let toml = minimal_v0_2_0().replace("[repos.lez]", "[repos.lssa]");
-        let err = parse_config(&toml).expect_err("lssa section should be rejected");
-        assert!(err.to_string().contains("init"), "{err}");
-        let doc: DocumentMut = toml.parse().expect("re-parse for markers");
-        let markers = detect_old_schema_markers(&doc, "0.2.0");
-        assert!(markers.has_lssa, "{markers:?}");
-    }
-
-    #[test]
     fn parse_localnet_port_out_of_range_errors() {
-        let toml = minimal_v0_2_0().replace("port = 3040", "port = 70000");
+        let toml = minimal_current().replace("port = 3040", "port = 70000");
         let err = parse_config(&toml).unwrap_err();
         assert!(
             err.to_string().contains("70000") || err.to_string().contains("u16"),
@@ -2134,7 +1820,7 @@ role = "project"
 
     #[test]
     fn rejects_repo_source_starting_with_dash() {
-        let toml = minimal_v0_2_0().replace(
+        let toml = minimal_current().replace(
             &format!("source = \"{}\"\npin = \"{}\"", LEZ_SOURCE, DEFAULT_LEZ.sha),
             &format!(
                 "source = \"-upload-pack=evil\"\npin = \"{}\"",
@@ -2149,7 +1835,7 @@ role = "project"
 
     #[test]
     fn rejects_repo_source_with_ext_transport() {
-        let toml = minimal_v0_2_0().replace(
+        let toml = minimal_current().replace(
             &format!("source = \"{}\"\npin = \"{}\"", LEZ_SOURCE, DEFAULT_LEZ.sha),
             &format!("source = \"ext::sh -c id\"\npin = \"{}\"", DEFAULT_LEZ.sha),
         );
@@ -2161,7 +1847,7 @@ role = "project"
 
     #[test]
     fn rejects_repo_source_with_ext_transport_case_insensitive() {
-        let toml = minimal_v0_2_0().replace(
+        let toml = minimal_current().replace(
             &format!("source = \"{}\"\npin = \"{}\"", LEZ_SOURCE, DEFAULT_LEZ.sha),
             &format!("source = \"EXT::sh -c id\"\npin = \"{}\"", DEFAULT_LEZ.sha),
         );
@@ -2171,7 +1857,7 @@ role = "project"
 
     #[test]
     fn rejects_repo_source_with_transport_helper_prefix() {
-        let toml = minimal_v0_2_0().replace(
+        let toml = minimal_current().replace(
             &format!("source = \"{}\"\npin = \"{}\"", LEZ_SOURCE, DEFAULT_LEZ.sha),
             &format!(
                 "source = \"transport-helper::evil\"\npin = \"{}\"",
@@ -2196,7 +1882,7 @@ role = "project"
             "./relative/repo",
             "extender/repo",
         ] {
-            let toml = minimal_v0_2_0().replace(
+            let toml = minimal_current().replace(
                 &format!("source = \"{}\"\npin = \"{}\"", LEZ_SOURCE, DEFAULT_LEZ.sha),
                 &format!("source = \"{}\"\npin = \"{}\"", source, DEFAULT_LEZ.sha),
             );
@@ -2207,7 +1893,7 @@ role = "project"
 
     #[test]
     fn parses_path_override_for_back_compat() {
-        let toml = minimal_v0_2_0().replace(
+        let toml = minimal_current().replace(
             "[repos.lez]\nsource",
             "[repos.lez]\npath = \"/abs/lez\"\nsource",
         );
@@ -2217,7 +1903,7 @@ role = "project"
 
     #[test]
     fn parse_config_with_run_profile_subsection() {
-        let toml = minimal_v0_2_0()
+        let toml = minimal_current()
             + "[run.profiles.e2e]\nreset = true\npost_deploy = [\"scripts/e2e.sh\"]\n";
         let cfg = parse_config(&toml).expect("parse");
         let prof = cfg.run.profiles.get("e2e").expect("e2e present");
@@ -2227,7 +1913,7 @@ role = "project"
 
     #[test]
     fn parse_config_with_run_watch_section() {
-        let toml = minimal_v0_2_0()
+        let toml = minimal_current()
             + "[run.watch]\ninclude = [\"programs/**/guest/**\"]\nexclude = [\"**/*.md\", \"Cargo.lock\"]\ndebounce_ms = 1500\n";
         let cfg = parse_config(&toml).expect("parse");
         assert_eq!(
@@ -2245,21 +1931,21 @@ role = "project"
     fn parse_config_run_watch_rejects_empty_glob() {
         // An empty pattern normalizes to match-all; an empty `exclude` would
         // silently suppress every watch trigger, so it's rejected at parse.
-        let toml = minimal_v0_2_0() + "[run.watch]\nexclude = [\"\"]\n";
+        let toml = minimal_current() + "[run.watch]\nexclude = [\"\"]\n";
         let err = parse_config(&toml).unwrap_err();
         assert!(err.to_string().contains("must not be empty"), "{err}");
     }
 
     #[test]
     fn parse_config_run_watch_rejects_negative_debounce() {
-        let toml = minimal_v0_2_0() + "[run.watch]\ndebounce_ms = -5\n";
+        let toml = minimal_current() + "[run.watch]\ndebounce_ms = -5\n";
         let err = parse_config(&toml).unwrap_err();
         assert!(err.to_string().contains("debounce_ms"), "{err}");
     }
 
     #[test]
     fn run_watch_round_trips_through_parse_serialize() {
-        let toml = minimal_v0_2_0()
+        let toml = minimal_current()
             + "[run.watch]\ninclude = [\"src/**\"]\nexclude = [\"**/target/**\"]\ndebounce_ms = 750\n";
         let cfg1 = parse_config(&toml).expect("parse");
         let serialized = serialize_config(&cfg1).expect("serialize");
@@ -2271,7 +1957,7 @@ role = "project"
 
     #[test]
     fn parse_config_default_profile_must_exist() {
-        let toml = minimal_v0_2_0() + "[run]\ndefault_profile = \"missing\"\n";
+        let toml = minimal_current() + "[run]\ndefault_profile = \"missing\"\n";
         let err = parse_config(&toml).unwrap_err();
         assert!(
             err.to_string().contains("missing")
@@ -2282,7 +1968,7 @@ role = "project"
 
     #[test]
     fn parse_config_default_profile_resolves() {
-        let toml = minimal_v0_2_0()
+        let toml = minimal_current()
             + "[run]\ndefault_profile = \"play\"\n[run.profiles.play]\npost_deploy = \"echo play\"\n";
         let cfg = parse_config(&toml).expect("parse");
         assert_eq!(cfg.run.default_profile.as_deref(), Some("play"));
@@ -2292,7 +1978,7 @@ role = "project"
 
     #[test]
     fn resolve_profile_explicit_selector_wins() {
-        let toml = minimal_v0_2_0()
+        let toml = minimal_current()
             + "[run]\npost_deploy = [\"echo inline\"]\ndefault_profile = \"play\"\n[run.profiles.play]\npost_deploy = \"echo play\"\n[run.profiles.e2e]\npost_deploy = \"echo e2e\"\n";
         let cfg = parse_config(&toml).expect("parse");
         let r = cfg.run.resolve_profile(Some("e2e")).expect("resolve");
@@ -2301,7 +1987,7 @@ role = "project"
 
     #[test]
     fn resolve_profile_unknown_name_errors_with_known_list() {
-        let toml = minimal_v0_2_0()
+        let toml = minimal_current()
             + "[run.profiles.play]\npost_deploy = \"echo play\"\n[run.profiles.e2e]\npost_deploy = \"echo e2e\"\n";
         let cfg = parse_config(&toml).expect("parse");
         let err = cfg.run.resolve_profile(Some("missing")).unwrap_err();
@@ -2312,7 +1998,7 @@ role = "project"
 
     #[test]
     fn resolve_profile_falls_back_to_inline_when_no_default() {
-        let toml = minimal_v0_2_0() + "[run]\nreset = true\n";
+        let toml = minimal_current() + "[run]\nreset = true\n";
         let cfg = parse_config(&toml).expect("parse");
         let r = cfg.run.resolve_profile(None).expect("resolve");
         assert!(r.reset);
@@ -2325,7 +2011,7 @@ role = "project"
     /// semantics.
     #[test]
     fn resolve_profile_default_profile_fully_shadows_inline() {
-        let toml = minimal_v0_2_0()
+        let toml = minimal_current()
             + "[run]\ndefault_profile = \"dev\"\npost_deploy = [\"echo inline\"]\nreset = true\n[run.profiles.dev]\npost_deploy = [\"echo dev\"]\n";
         let cfg = parse_config(&toml).expect("parse");
         let r = cfg.run.resolve_profile(None).expect("resolve");
@@ -2338,7 +2024,7 @@ role = "project"
 
     #[test]
     fn run_profiles_round_trip_through_parse_serialize() {
-        let toml = minimal_v0_2_0()
+        let toml = minimal_current()
             + "[run]\ndefault_profile = \"dev\"\n[run.profiles.dev]\npost_deploy = [\"echo dev\"]\n[run.profiles.e2e]\nreset = true\npost_deploy = [\"echo e2e\"]\n";
         let cfg1 = parse_config(&toml).expect("parse");
         let serialized = serialize_config(&cfg1).expect("serialize");
@@ -2353,7 +2039,7 @@ role = "project"
     #[test]
     fn run_profile_deploy_defaults_to_true() {
         // Absent `deploy` key → deploy runs, preserving historical behavior.
-        let toml = minimal_v0_2_0() + "[run.profiles.demo]\npost_deploy = \"echo demo\"\n";
+        let toml = minimal_current() + "[run.profiles.demo]\npost_deploy = \"echo demo\"\n";
         let cfg = parse_config(&toml).expect("parse");
         assert!(cfg.run.profiles.get("demo").expect("demo present").deploy);
         // The inline/default profile also defaults deploy to true.
@@ -2363,7 +2049,7 @@ role = "project"
 
     #[test]
     fn parse_config_run_profile_deploy_false() {
-        let toml = minimal_v0_2_0()
+        let toml = minimal_current()
             + "[run.profiles.demo]\ndeploy = false\npost_deploy = [\"scripts/self-deploy.sh\"]\n";
         let cfg = parse_config(&toml).expect("parse");
         let demo = cfg.run.profiles.get("demo").expect("demo present");
@@ -2373,7 +2059,7 @@ role = "project"
 
     #[test]
     fn parse_config_inline_run_deploy_false() {
-        let toml = minimal_v0_2_0() + "[run]\ndeploy = false\n";
+        let toml = minimal_current() + "[run]\ndeploy = false\n";
         let cfg = parse_config(&toml).expect("parse");
         assert!(!cfg.run.inline.deploy);
         let resolved = cfg.run.resolve_profile(None).expect("resolve");
@@ -2382,7 +2068,7 @@ role = "project"
 
     #[test]
     fn run_profile_deploy_round_trips_through_parse_serialize() {
-        let toml = minimal_v0_2_0()
+        let toml = minimal_current()
             + "[run]\ndeploy = false\n[run.profiles.demo]\ndeploy = false\npost_deploy = [\"echo demo\"]\n";
         let cfg1 = parse_config(&toml).expect("parse");
         let serialized = serialize_config(&cfg1).expect("serialize");
@@ -2396,7 +2082,7 @@ role = "project"
     #[test]
     fn run_profile_deploy_true_is_not_serialized() {
         // The `true` default must not be emitted, to keep scaffold.toml minimal.
-        let toml = minimal_v0_2_0() + "[run.profiles.demo]\npost_deploy = [\"echo demo\"]\n";
+        let toml = minimal_current() + "[run.profiles.demo]\npost_deploy = [\"echo demo\"]\n";
         let cfg = parse_config(&toml).expect("parse");
         let serialized = serialize_config(&cfg).expect("serialize");
         assert!(
@@ -2408,7 +2094,7 @@ role = "project"
     #[test]
     fn run_profile_topup_defaults_to_true() {
         // Absent `topup` key → topup runs, preserving historical behavior.
-        let toml = minimal_v0_2_0() + "[run.profiles.demo]\npost_deploy = \"echo demo\"\n";
+        let toml = minimal_current() + "[run.profiles.demo]\npost_deploy = \"echo demo\"\n";
         let cfg = parse_config(&toml).expect("parse");
         assert!(cfg.run.profiles.get("demo").expect("demo present").topup);
         // The inline/default profile also defaults topup to true.
@@ -2418,7 +2104,7 @@ role = "project"
 
     #[test]
     fn parse_config_run_profile_topup_false() {
-        let toml = minimal_v0_2_0()
+        let toml = minimal_current()
             + "[run.profiles.demo]\ntopup = false\npost_deploy = [\"cargo run --bin demo\"]\n";
         let cfg = parse_config(&toml).expect("parse");
         let demo = cfg.run.profiles.get("demo").expect("demo present");
@@ -2428,7 +2114,7 @@ role = "project"
 
     #[test]
     fn parse_config_inline_run_topup_false() {
-        let toml = minimal_v0_2_0() + "[run]\ntopup = false\n";
+        let toml = minimal_current() + "[run]\ntopup = false\n";
         let cfg = parse_config(&toml).expect("parse");
         assert!(!cfg.run.inline.topup);
         let resolved = cfg.run.resolve_profile(None).expect("resolve");
@@ -2437,7 +2123,7 @@ role = "project"
 
     #[test]
     fn run_profile_topup_round_trips_through_parse_serialize() {
-        let toml = minimal_v0_2_0()
+        let toml = minimal_current()
             + "[run]\ntopup = false\n[run.profiles.demo]\ntopup = false\npost_deploy = [\"echo demo\"]\n";
         let cfg1 = parse_config(&toml).expect("parse");
         let serialized = serialize_config(&cfg1).expect("serialize");
@@ -2451,7 +2137,7 @@ role = "project"
     #[test]
     fn run_profile_topup_true_is_not_serialized() {
         // The `true` default must not be emitted, to keep scaffold.toml minimal.
-        let toml = minimal_v0_2_0() + "[run.profiles.demo]\npost_deploy = [\"echo demo\"]\n";
+        let toml = minimal_current() + "[run.profiles.demo]\npost_deploy = [\"echo demo\"]\n";
         let cfg = parse_config(&toml).expect("parse");
         let serialized = serialize_config(&cfg).expect("serialize");
         assert!(

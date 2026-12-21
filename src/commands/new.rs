@@ -7,15 +7,15 @@ use anyhow::{bail, Context};
 
 use crate::config::serialize_config;
 use crate::constants::{
-    DEFAULT_LEZ, DEFAULT_SPEL, FRAMEWORK_KIND_DEFAULT, FRAMEWORK_KIND_LEZ_FRAMEWORK,
-    FRAMEWORK_KIND_SPEL, SPEL_BIN_REL_PATH, SPEL_SOURCE,
+    DEFAULT_LEZ, DEFAULT_SPEL, FRAMEWORK_KIND_DEFAULT, FRAMEWORK_KIND_SPEL, SPEL_BIN_REL_PATH,
+    SPEL_SOURCE,
 };
 use crate::model::Config;
 use crate::process::{apply_host_cc_overrides, run_checked};
 use crate::project::bootstrap_cache_root;
 use crate::repo::{sync_repo_to_pin_at_path_with_opts, RepoSyncOptions};
 use crate::state::write_text;
-use crate::template::copy::{copy_dir_recursive, patch_tail_call_program_ids};
+use crate::template::copy::copy_dir_recursive;
 use crate::template::project::{apply_overlay, ensure_scaffold_in_gitignore, OverlayRenderContext};
 use crate::template::skills::apply_skills;
 use crate::DynResult;
@@ -42,17 +42,8 @@ pub(crate) fn create_project_in(base_dir: &Path, cmd: NewCommand) -> DynResult<P
     let template_variant = match cmd.template.as_str() {
         FRAMEWORK_KIND_DEFAULT => cmd.template.clone(),
         FRAMEWORK_KIND_SPEL => cmd.template.clone(),
-        FRAMEWORK_KIND_LEZ_FRAMEWORK => {
-            eprintln!(
-                "warning: template `lez-framework` is deprecated; use `--template spel` instead."
-            );
-            FRAMEWORK_KIND_SPEL.to_string()
-        }
         other => {
-            bail!(
-                "unsupported template `{other}`. \
-                 Expected `default` or `spel` (or the deprecated alias `lez-framework`)."
-            )
+            bail!("unsupported template `{other}`. Expected `default` or `spel`.")
         }
     };
 
@@ -354,9 +345,6 @@ fn cmd_new_default(
     }
 
     copy_dir_recursive(&template_root, target).context("failed to copy scaffold template")?;
-    if template_variant == FRAMEWORK_KIND_DEFAULT {
-        patch_tail_call_program_ids(target)?;
-    }
     let overlay_ctx = OverlayRenderContext {
         crate_name: &crate_name,
         lez_pin: &cfg.lez.pin,

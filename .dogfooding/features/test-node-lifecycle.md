@@ -46,7 +46,7 @@ retired: [TNODE-007]
 
 `test-node` runs disposable sequencers for integration tests. Each node has its own port,
 config, database, log and runtime dir under `.scaffold/test-nodes/<id>/`, independent of the
-developer localnet. Nodes follow the caller project's LEZ and circuits pins, and every pin
+developer localnet. Nodes follow the caller project's LEZ pin, and every pin
 value is annotated with where it came from (`cli_override` → `project_config` →
 `scaffold_default`). Commands take `--project <root>`, so they can run from anywhere. Always
 validate against a real sequencer, never a stub. Related:
@@ -59,8 +59,8 @@ step says otherwise). Nodes are meant to be thrown away: use a fresh one per sce
 
 ### Expected
 `test-node pins` (and `--json`) reports the LEZ source/ref, resolved commit, checkout path,
-ownership (`managed_cache` or `caller_provided`), sequencer binary path and circuits
-version/path, each with its origin. The circuits version matches `[circuits].version`.
+ownership (`managed_cache` or `caller_provided`) and sequencer binary path, with the origin
+of the source and ref. There are no circuits fields (LEZ v0.4 builds its circuits in).
 `pins` is read-only. `--lez-ref <ref>` overrides the ref (`lez_ref_origin: cli_override`) and
 points `lez_checkout` at `<cache_root>/repos/lez/<ref>` without cloning anything;
 `lez_resolved_commit` stays `null` until that checkout exists.
@@ -69,13 +69,13 @@ points `lez_checkout` at `<cache_root>/repos/lez/<ref>` without cloning anything
 CREATE-001.
 
 ### Steps
-1. `tn pins --project "$P"; tn pins --project "$P" --json | jq .; grep -A2 '^\[circuits\]' "$P/scaffold.toml"`
+1. `tn pins --project "$P"; tn pins --project "$P" --json | jq .`
 2. `tn pins --project "$P" --lez-ref dogfood-unused-ref --json | jq '{lez_ref, lez_ref_origin, lez_checkout, checkout_ownership, lez_resolved_commit}'`,
    then `ls <lez_checkout>; echo "exit=$?"`.
 
 ### Success criteria
-- The JSON parses, includes `lez_checkout` and origins, and the circuits version equals
-  `[circuits].version`.
+- The JSON parses, includes `lez_checkout`, `sequencer_binary` and both origins
+  (`project_config`), and `lez_ref` is `[repos.lez].pin`.
 - Step 2 reports `lez_ref: dogfood-unused-ref`, `lez_ref_origin: cli_override`,
   `checkout_ownership: managed_cache`, a `lez_checkout` ending in
   `/repos/lez/dogfood-unused-ref` and `lez_resolved_commit: null`. That directory does not
@@ -84,14 +84,14 @@ CREATE-001.
 ## TNODE-002 — Prepare and check test-node prerequisites
 
 ### Expected
-`test-node prepare` resolves the pins, ensures the checkout and the circuits release
-(downloaded with curl), builds `sequencer_service` and ends with `test-node prerequisites
-ready`. `--json` reports the checkout, commit, binary and circuits paths. `test-node doctor`
-reports pin drift, checkout presence/commit/cleanliness, sequencer binary, circuits and
-platform support as separate checks, and exits non-zero only when a real prerequisite is
+`test-node prepare` resolves the pins, ensures the checkout, builds the standalone
+`sequencer_service` and ends with `test-node prerequisites ready`. `--json` reports the
+checkout, its ownership, commit and binary path. `test-node doctor` reports pin drift,
+checkout presence/commit/cleanliness, the standalone sequencer binary and platform support
+as separate checks, and exits non-zero only when a real prerequisite is
 missing; the fix it names is `test-node prepare`. `prepare --cache-root DIR` puts the managed
 LEZ checkout under `DIR/repos/lez/<ref>` instead of the project's cache root, and `prepare
---lez-ref <ref>` builds that ref. Circuits still go to the project's configured install dir.
+--lez-ref <ref>` builds that ref.
 
 ### Preconditions
 TNODE-001 and r0vm provisioned (see "Toolchain" in [product.md](../product.md)). For step 1,
@@ -106,17 +106,17 @@ call it `$FRESH`): in a prepared project nothing is missing and the hint cannot 
    ```bash
    PIN=$(echo "$PJ" | jq -r .lez_commit); SRC=$(echo "$PJ" | jq -r .checkout)
    mkdir -p "$SCRATCH_ROOT/tn-cache/repos/lez" && cp -a "$SRC" "$SCRATCH_ROOT/tn-cache/repos/lez/$PIN"
-   tn prepare --project "$P" --cache-root "$SCRATCH_ROOT/tn-cache" --lez-ref "$PIN" --json | jq '{checkout, checkout_ownership, lez_commit, circuits_path}'
+   tn prepare --project "$P" --cache-root "$SCRATCH_ROOT/tn-cache" --lez-ref "$PIN" --json | jq '{checkout, checkout_ownership, lez_commit, sequencer_binary}'
    git -C "$SRC" status --short
    ```
 
 ### Success criteria
-- Step 1 exits non-zero: a FAIL row for the missing circuits (and for the checkout or binary
-  on a cold cache), each with a fix naming `test-node prepare`, and no panic.
+- Step 1 exits non-zero: a FAIL row for the missing sequencer binary (and the checkout on a
+  cold cache), each with a fix naming `test-node prepare`, and no panic.
 - Step 2 exits 0 and prints `true`.
 - Step 3 exits 0 with `checkout` equal to `$SCRATCH_ROOT/tn-cache/repos/lez/$PIN`,
-  `checkout_ownership: managed_cache`, `lez_commit` equal to `$PIN`, and `circuits_path` still
-  under `$P`. The original checkout has no changes.
+  `checkout_ownership: managed_cache`, `lez_commit` equal to `$PIN`, and `sequencer_binary`
+  inside that checkout. The original checkout has no changes.
 
 ### Notes
 A cold `prepare` builds the sequencer (see "Long steps" in product.md); background it.
@@ -127,7 +127,8 @@ these overrides: they always use the project's own LEZ checkout.
 ## TNODE-003 — Start, inspect and stop an isolated node
 
 ### Expected
-`test-node start --json` prints `rpc_url`, `pid`, `state_dir`, `config_path`, `log_path`,
+`test-node start --json` prints `rpc_url`, `pid`, `state_dir`, `config_path` (the node's
+sequencer home config, `<state_dir>/home/sequencer_config.json`), `log_path`,
 `genesis_block_id` and `block_height`. The default `--port 0` picks a free port, and the
 block height rises within seconds. The RPC listens on `127.0.0.1` only. `status --node <id>
 --json` reports `healthy` and the RPC URL, and exits non-zero when unhealthy or unknown.
@@ -144,7 +145,7 @@ TNODE-002.
 1. `SJ=$(tn start --project "$P" --json); echo "$SJ"; NODE=$(echo "$SJ" | jq -r .state_dir | xargs basename)`
 2. `ss -ltnp | grep sequencer; tn status --node "$NODE" --project "$P" --json`
 3. `tn stop --node "$NODE" --project "$P"; ls "$P/.scaffold/test-nodes"; tn status --node "$NODE" --project "$P" --json; echo "exit=$?"`
-4. `git -C "$(tn pins --project "$P" --json | jq -r .lez_checkout)" status --short; ls "$(tn pins --project "$P" --json | jq -r .circuits_path)"`
+4. `git -C "$(tn pins --project "$P" --json | jq -r .lez_checkout)" status --short`
 5. `cd "$P" && SJ=$(tn start --project . --work-dir "$SCRATCH_ROOT/tn-work" --json) && echo "$SJ" | jq -r .state_dir && jq -r .home "$(echo "$SJ" | jq -r .config_path)" && tn stop --node "$SCRATCH_ROOT/tn-work" --project .`
 6. `mkdir -p "$SCRATCH_ROOT/tn-keep" && echo '{}' > "$SCRATCH_ROOT/tn-keep/important.json" && tn start --project "$P" --work-dir "$SCRATCH_ROOT/tn-keep"; echo "exit=$?"; ls "$SCRATCH_ROOT/tn-keep"`
 
@@ -153,8 +154,7 @@ TNODE-002.
 - Step 2: the node's port is bound to `127.0.0.1`, not `0.0.0.0`, and status is `healthy`.
 - Step 3: `test node stopped`, the node dir is gone, and status exits non-zero with
   `unknown test node`.
-- Step 4: the LEZ checkout has no new or modified files, and the circuits install exists
-  (start materialises it if it was missing).
+- Step 4: the LEZ checkout has no new or modified files.
 - Step 5 starts although `--project` is relative, prints `$SCRATCH_ROOT/tn-work` as the
   state dir and an absolute `home`, and `stop` accepts the path as `--node`.
 - Step 6 exits non-zero with `is not empty`, starts no node, and `important.json` is still there.
