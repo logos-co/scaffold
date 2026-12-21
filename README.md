@@ -125,15 +125,16 @@ alias `lgs`. They are functionally identical, so use whichever you prefer.
 ### Tab completion
 
 Tab completion works without setup: the first time you run `lgs` in a
-terminal, it installs completions for your shell (bash, zsh or fish) wherever
-that shell already loads them from, and refreshes them after every upgrade.
-Open a new terminal, type `lgs ` and press Tab.
+terminal, it installs completions for your shell (bash, zsh or fish) in a
+directory under your home that the shell already loads them from, and
+refreshes them after every upgrade. Open a new terminal, type `lgs ` and press
+Tab.
 
-If your shell has no such place (zsh without a writable `fpath` directory, or
-bash without the bash-completion package), `lgs` says so once. Then run:
+If your shell has no such place in your home (zsh without oh-my-zsh, for
+example), `lgs` says so once. Then run:
 
 ```bash
-lgs completions install            # adds one marked block to ~/.zshrc or ~/.bashrc
+lgs completions install            # may use a shared dir (Homebrew) or add a block to ~/.zshrc / ~/.bashrc
 lgs completions install --dry-run  # show what it would change
 ```
 

@@ -112,15 +112,19 @@ Never upload an archive without listing its contents and asking the user.
 ### Expected
 An interactive run of `lgs` (stdin and stderr are terminals, `CI` unset), even just `lgs
 --help`, installs completions for the shell in `$SHELL` where that shell already loads them
-from: bash `~/.local/share/bash-completion/completions/{lgs,logos-scaffold}`, fish
-`~/.config/fish/completions/{lgs,logos-scaffold}.fish`, zsh `_lgs` in oh-my-zsh's
-`completions/` or the first writable directory of zsh's default `fpath`. It prints one line
-naming the file; later runs are silent. Scripts carry a `# logos-scaffold completions
-<version>` stamp (line 2; zsh's line 1 is `#compdef lgs logos-scaffold`). With no writable
-zsh directory it writes nothing and prints a one-time hint to run `lgs completions install`,
-which writes `~/.zfunc/_lgs` and one marked block in `~/.zshrc`; a second `install` changes
-nothing. `LOGOS_SCAFFOLD_NO_AUTO_COMPLETIONS=1`, a non-interactive run, or `CI=1` writes
-nothing. `completions <bash|zsh|fish>` prints the script.
+from, and only under `$HOME`: bash
+`${BASH_COMPLETION_USER_DIR:-~/.local/share/bash-completion}/completions/{lgs,logos-scaffold}`,
+fish `~/.config/fish/completions/{lgs,logos-scaffold}.fish`, zsh `_lgs` in oh-my-zsh's
+`completions/` or a writable `fpath` directory under `$HOME`. It prints one line naming the
+file (nothing under `-q` / `LOGOS_SCAFFOLD_QUIET=1`, but it still installs); later runs are
+silent and spawn no `zsh`. Scripts carry a `# logos-scaffold completions <version>` stamp
+(line 2; zsh's line 1 is `#compdef lgs logos-scaffold`), and an older stamp is refreshed.
+Without such a directory, even as root where system `fpath` directories are writable, it
+writes nothing outside `$HOME` and prints a one-time hint to run `lgs completions install`,
+which uses a writable shared `fpath` directory if there is one, else writes `~/.zfunc/_lgs`
+and one marked block in `~/.zshrc`; a second `install` changes nothing.
+`LOGOS_SCAFFOLD_NO_AUTO_COMPLETIONS=1`, a non-interactive run, or `CI=1` writes nothing.
+`completions <bash|zsh|fish>` prints the script.
 
 ### Preconditions
 bash with the bash-completion package; zsh and fish to cover those. A throwaway `HOME`
@@ -137,6 +141,8 @@ hint, a user who cannot write any default `fpath` directory (a normal user on Li
 4. Fish: as step 1 with `SHELL=/usr/bin/fish`, then
    `fish -c 'complete -C "lgs loc"; complete -C "logos-scaffold localnet st"'`.
 5. `H2=$(mktemp -d); script -qec "env HOME=$H2 SHELL=/bin/bash LOGOS_SCAFFOLD_NO_AUTO_COMPLETIONS=1 $SCAFFOLD_BIN --version" /dev/null; env HOME=$H2 SHELL=/bin/bash $SCAFFOLD_BIN --version; ls -A $H2`
+6. `H3=$(mktemp -d); script -qec "env -u CI HOME=$H3 SHELL=/bin/bash $SCAFFOLD_BIN -q --version" /dev/null; ls $H3/.local/share/bash-completion/completions`
+7. As root with `SHELL=/usr/bin/zsh` and no oh-my-zsh: `ls -A /usr/local/share/zsh/site-functions > /tmp/before; script -qec "env -u CI HOME=$(mktemp -d) $SCAFFOLD_BIN --version" /dev/null; ls -A /usr/local/share/zsh/site-functions | diff /tmp/before -`
 
 ### Success criteria
 - Step 1: the first run prints `lgs: enabled Tab completion for bash (…)`, the second nothing
@@ -148,6 +154,9 @@ hint, a user who cannot write any default `fpath` directory (a normal user on Li
   Tab completes `localnet`.
 - Step 4: the first run reports the fish file; both `complete -C` calls list subcommands.
 - Step 5 lists nothing: opted-out and non-interactive runs write nothing.
+- Step 6 prints only the version line, and both bash files exist.
+- Step 7 prints the one-time hint and the `diff` is empty: nothing was written (or probed)
+  outside `$HOME`.
 
 ### Notes
 `$SHELL` is the login shell, not necessarily the one being typed in; `completions install

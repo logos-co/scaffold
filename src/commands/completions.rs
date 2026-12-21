@@ -128,8 +128,14 @@ fn detect_shell() -> Option<Shell> {
 #[derive(Clone, Debug)]
 pub(crate) struct Env {
     pub(crate) home: PathBuf,
-    pub(crate) xdg_data: PathBuf,
+    /// bash-completion's user directory, as bash-completion itself resolves it:
+    /// `${BASH_COMPLETION_USER_DIR:-${XDG_DATA_HOME:-~/.local/share}/bash-completion}/completions`.
+    pub(crate) bash_dir: PathBuf,
     pub(crate) xdg_config: PathBuf,
+    /// scaffold's own cache (`${XDG_CACHE_HOME:-~/.cache}/logos-scaffold`).
+    pub(crate) cache: PathBuf,
+    /// oh-my-zsh's install directory (`$ZSH`, else `~/.oh-my-zsh`).
+    pub(crate) omz: PathBuf,
     /// zsh's `fpath` without any rc file (`zsh -f`), empty when unknown.
     pub(crate) zsh_fpath: Vec<PathBuf>,
 }
@@ -137,17 +143,23 @@ pub(crate) struct Env {
 impl Env {
     fn from_process() -> Option<Self> {
         let home = PathBuf::from(std::env::var_os("HOME")?);
-        let xdg = |var: &str, default: &str| {
+        let abs_var = |var: &str| {
             std::env::var_os(var)
                 .map(PathBuf::from)
                 .filter(|p| p.is_absolute())
-                .unwrap_or_else(|| home.join(default))
         };
+        let xdg_data = abs_var("XDG_DATA_HOME").unwrap_or_else(|| home.join(".local/share"));
         Some(Self {
-            xdg_data: xdg("XDG_DATA_HOME", ".local/share"),
-            xdg_config: xdg("XDG_CONFIG_HOME", ".config"),
-            home,
+            bash_dir: abs_var("BASH_COMPLETION_USER_DIR")
+                .unwrap_or_else(|| xdg_data.join("bash-completion"))
+                .join("completions"),
+            xdg_config: abs_var("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config")),
+            cache: abs_var("XDG_CACHE_HOME")
+                .unwrap_or_else(|| home.join(".cache"))
+                .join("logos-scaffold"),
+            omz: abs_var("ZSH").unwrap_or_else(|| home.join(".oh-my-zsh")),
             zsh_fpath: Vec::new(),
+            home,
         })
     }
 
@@ -164,6 +176,12 @@ impl Env {
         }
         self
     }
+
+    /// Records which files this shell's completions were installed to.
+    fn record_path(&self, shell: Shell) -> PathBuf {
+        self.cache
+            .join(format!("completions-{}", shell_name(shell)))
+    }
 }
 
 /// A plan to make tab completion work for one shell.
@@ -176,25 +194,28 @@ pub(crate) struct Plan {
     pub(crate) rc: Option<(PathBuf, String)>,
 }
 
-/// Where completions go without touching an rc file; `None` when the shell
-/// has no such place on this machine.
+/// Where completions go automatically: a directory under `$HOME` that the
+/// shell already loads completions from, so no rc file is touched and nothing
+/// outside the user's home is ever written (not even as root, where system
+/// completion directories are writable). `None` when the shell has no such
+/// place.
 pub(crate) fn auto_plan(shell: Shell, env: &Env) -> Option<Plan> {
     match shell {
-        Shell::Bash => {
-            let dir = env.xdg_data.join("bash-completion/completions");
-            Some(Plan {
-                files: vec![dir.join("lgs"), dir.join("logos-scaffold")],
-                rc: None,
-            })
-        }
+        Shell::Bash => env.bash_dir.starts_with(&env.home).then(|| Plan {
+            files: vec![
+                env.bash_dir.join("lgs"),
+                env.bash_dir.join("logos-scaffold"),
+            ],
+            rc: None,
+        }),
         Shell::Fish => {
             let dir = env.xdg_config.join("fish/completions");
-            Some(Plan {
+            dir.starts_with(&env.home).then(|| Plan {
                 files: vec![dir.join("lgs.fish"), dir.join("logos-scaffold.fish")],
                 rc: None,
             })
         }
-        Shell::Zsh => zsh_auto_dir(env).map(|dir| Plan {
+        Shell::Zsh => zsh_dir(env, true).map(|dir| Plan {
             files: vec![dir.join("_lgs")],
             rc: None,
         }),
@@ -203,45 +224,62 @@ pub(crate) fn auto_plan(shell: Shell, env: &Env) -> Option<Plan> {
 }
 
 /// A directory zsh already loads completions from and the user can write:
-/// oh-my-zsh's `completions` dir, or the first writable `fpath` entry (for
-/// example Homebrew's `share/zsh/site-functions`). System directories are
-/// normally not writable, so this does not need root.
-fn zsh_auto_dir(env: &Env) -> Option<PathBuf> {
-    let omz = std::env::var_os("ZSH")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| env.home.join(".oh-my-zsh"));
-    if omz.join("oh-my-zsh.sh").is_file() {
-        return Some(omz.join("completions"));
+/// oh-my-zsh's `completions`, else the first writable `fpath` entry. With
+/// `home_only` (the automatic route) both must be under `$HOME`; the explicit
+/// `completions install` may also use a shared one such as Homebrew's
+/// `share/zsh/site-functions`, since the user asked and the path is printed.
+fn zsh_dir(env: &Env, home_only: bool) -> Option<PathBuf> {
+    let allowed = |dir: &Path| !home_only || dir.starts_with(&env.home);
+    if env.omz.join("oh-my-zsh.sh").is_file() && allowed(&env.omz) {
+        return Some(env.omz.join("completions"));
     }
     env.zsh_fpath
         .iter()
-        .find(|dir| dir.is_dir() && is_writable_dir(dir))
+        .find(|dir| allowed(dir) && dir.is_dir() && is_writable_dir(dir))
         .cloned()
 }
 
+/// Whether this process may create files in `dir`. Asks the kernel
+/// (`access(2)`) instead of creating a probe file.
 fn is_writable_dir(dir: &Path) -> bool {
-    let probe = dir.join(format!(".lgs-write-probe-{}", std::process::id()));
-    let ok = fs::write(&probe, b"").is_ok();
-    let _ = fs::remove_file(&probe);
-    ok
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `path` is a valid NUL-terminated string for the call's duration.
+    unsafe { libc::access(path.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
 }
 
 /// The plan `lgs completions install` carries out: the automatic location
-/// when there is one, else a user directory plus the rc block the shell needs.
+/// when there is one, else a shared directory the shell loads (zsh), else a
+/// user directory plus the rc block the shell needs.
 pub(crate) fn install_plan(shell: Shell, env: &Env) -> DynResult<Plan> {
-    match shell {
-        Shell::Zsh => Ok(auto_plan(shell, env).unwrap_or_else(|| {
-            let dir = env.home.join(".zfunc");
-            Plan {
-                files: vec![dir.join("_lgs")],
-                rc: Some((
-                    env.home.join(".zshrc"),
-                    "fpath=(~/.zfunc $fpath)\nautoload -Uz compinit && compinit\n".to_string(),
-                )),
-            }
-        })),
+    let plan = match shell {
+        Shell::Zsh => auto_plan(shell, env)
+            .or_else(|| {
+                zsh_dir(env, false).map(|dir| Plan {
+                    files: vec![dir.join("_lgs")],
+                    rc: None,
+                })
+            })
+            .unwrap_or_else(|| {
+                let dir = env.home.join(".zfunc");
+                Plan {
+                    files: vec![dir.join("_lgs")],
+                    rc: Some((
+                        env.home.join(".zshrc"),
+                        "fpath=(~/.zfunc $fpath)\nautoload -Uz compinit && compinit\n".to_string(),
+                    )),
+                }
+            }),
         Shell::Bash => {
-            let mut plan = auto_plan(shell, env).expect("bash always has a user directory");
+            let mut plan = Plan {
+                files: vec![
+                    env.bash_dir.join("lgs"),
+                    env.bash_dir.join("logos-scaffold"),
+                ],
+                rc: None,
+            };
             // bash-completion loads the user directory on demand; without it,
             // source the script from ~/.bashrc instead.
             if !bash_completion_loader_present() {
@@ -250,11 +288,18 @@ pub(crate) fn install_plan(shell: Shell, env: &Env) -> DynResult<Plan> {
                     format!("[ -f \"{0}\" ] && . \"{0}\"\n", plan.files[0].display()),
                 ));
             }
-            Ok(plan)
+            plan
         }
-        Shell::Fish => Ok(auto_plan(shell, env).expect("fish always has a user directory")),
+        Shell::Fish => {
+            let dir = env.xdg_config.join("fish/completions");
+            Plan {
+                files: vec![dir.join("lgs.fish"), dir.join("logos-scaffold.fish")],
+                rc: None,
+            }
+        }
         other => bail!("completions install supports bash, zsh and fish, not {other}"),
-    }
+    };
+    Ok(plan)
 }
 
 fn bash_completion_loader_present() -> bool {
@@ -269,11 +314,12 @@ fn bash_completion_loader_present() -> bool {
 }
 
 /// Whether every file of `plan` holds this version's script.
-fn up_to_date(plan: &Plan) -> bool {
+fn up_to_date(files: &[PathBuf]) -> bool {
     let stamp = version_stamp();
-    plan.files
-        .iter()
-        .all(|f| fs::read_to_string(f).is_ok_and(|text| text.lines().take(2).any(|l| l == stamp)))
+    !files.is_empty()
+        && files.iter().all(|f| {
+            fs::read_to_string(f).is_ok_and(|text| text.lines().take(2).any(|l| l == stamp))
+        })
 }
 
 /// A file scaffold may overwrite: missing, or one it wrote itself.
@@ -334,6 +380,29 @@ pub(crate) fn apply(shell: Shell, plan: &Plan) -> DynResult<bool> {
     Ok(changed)
 }
 
+/// What an earlier install (automatic or `completions install`) wrote for
+/// this shell. `Some(vec![])` means "looked, there is no automatic place";
+/// `None` means nothing is recorded yet.
+fn read_record(env: &Env, shell: Shell) -> Option<Vec<PathBuf>> {
+    let text = fs::read_to_string(env.record_path(shell)).ok()?;
+    let mut lines = text.lines();
+    // A record from another scaffold version is re-resolved, so a change in
+    // where completions belong is picked up after an upgrade.
+    if lines.next() != Some(env!("CARGO_PKG_VERSION")) {
+        return None;
+    }
+    Some(lines.filter(|l| !l.is_empty()).map(PathBuf::from).collect())
+}
+
+fn write_record(env: &Env, shell: Shell, files: &[PathBuf]) {
+    let mut text = format!("{}\n", env!("CARGO_PKG_VERSION"));
+    for f in files {
+        text.push_str(&format!("{}\n", f.display()));
+    }
+    let _ = fs::create_dir_all(&env.cache);
+    let _ = fs::write(env.record_path(shell), text);
+}
+
 #[cfg(unix)]
 fn set_mode_644(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
@@ -382,6 +451,8 @@ pub(crate) fn cmd_install(shell: Option<Shell>, dry_run: bool) -> DynResult<()> 
         return Ok(());
     }
     let changed = apply(shell, &plan)?;
+    // Later interactive runs keep exactly these files current.
+    write_record(&env, shell, &plan.files);
     let what = if changed {
         "installed"
     } else {
@@ -399,20 +470,36 @@ pub(crate) fn cmd_install(shell: Option<Shell>, dry_run: bool) -> DynResult<()> 
 }
 
 /// Called on every run: keep completions installed and current for an
-/// interactive user, silently and without ever failing the command.
-pub(crate) fn auto_install() {
+/// interactive user, without ever failing the command. `quiet` (`-q` or
+/// `LOGOS_SCAFFOLD_QUIET`) still installs, but says nothing.
+pub(crate) fn auto_install(quiet: bool) {
     if !auto_install_wanted() {
         return;
     }
     let (Some(shell), Some(env)) = (detect_shell(), Env::from_process()) else {
         return;
     };
-    // Cheap path first: the common case is "installed and current", which
-    // needs no `zsh` subprocess.
-    if let Some(plan) = auto_plan(shell, &env) {
-        if up_to_date(&plan) {
+    let quiet = quiet || !crate::process::command_echo_enabled();
+    // Steady state: the record names the installed files (or that there is
+    // no automatic place); one small file plus a stamp per file to read, no
+    // `zsh` subprocess.
+    match read_record(&env, shell) {
+        Some(files) if files.is_empty() => {
+            hint_once(shell, &env, quiet);
             return;
         }
+        Some(files) => {
+            if up_to_date(&files) {
+                return;
+            }
+            // Same files, older scaffold: refresh them in place.
+            let plan = Plan { files, rc: None };
+            if plan.files.iter().all(|f| ours_or_absent(f)) {
+                let _ = apply(shell, &plan);
+            }
+            return;
+        }
+        None => {}
     }
     let env = if shell == Shell::Zsh {
         env.with_zsh_fpath()
@@ -422,19 +509,22 @@ pub(crate) fn auto_install() {
     match auto_plan(shell, &env) {
         Some(plan) => {
             let fresh = plan.files.iter().all(|f| !f.exists());
-            if plan.files.iter().all(|f| ours_or_absent(f))
-                && matches!(apply(shell, &plan), Ok(true))
-                && fresh
-            {
-                eprintln!(
-                    "lgs: enabled Tab completion for {} ({}); it works in new terminals. \
-                     Opt out with {NO_AUTO_ENV}=1.",
-                    shell_name(shell),
-                    plan.files[0].display()
-                );
+            if plan.files.iter().all(|f| ours_or_absent(f)) && apply(shell, &plan).is_ok() {
+                write_record(&env, shell, &plan.files);
+                if fresh && !quiet {
+                    eprintln!(
+                        "lgs: enabled Tab completion for {} ({}); it works in new terminals. \
+                         Opt out with {NO_AUTO_ENV}=1.",
+                        shell_name(shell),
+                        plan.files[0].display()
+                    );
+                }
             }
         }
-        None => hint_once(shell, &env),
+        None => {
+            write_record(&env, shell, &[]);
+            hint_once(shell, &env, quiet);
+        }
     }
 }
 
@@ -443,20 +533,15 @@ fn auto_install_wanted() -> bool {
     !off(NO_AUTO_ENV) && !off("CI") && io::stdin().is_terminal() && io::stderr().is_terminal()
 }
 
-/// zsh with no writable `fpath` directory needs `lgs completions install`;
-/// say so once, not on every run.
-fn hint_once(shell: Shell, env: &Env) {
-    let marker = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| env.home.join(".cache"))
-        .join("logos-scaffold/completions-hint-shown");
-    if marker.exists() {
+/// A shell with no automatic place needs `lgs completions install`; say so
+/// once, not on every run. In quiet mode say nothing and leave the hint for a
+/// later, non-quiet run.
+fn hint_once(shell: Shell, env: &Env, quiet: bool) {
+    let marker = env.cache.join("completions-hint-shown");
+    if quiet || marker.exists() {
         return;
     }
-    if let Some(dir) = marker.parent() {
-        let _ = fs::create_dir_all(dir);
-    }
+    let _ = fs::create_dir_all(&env.cache);
     if fs::write(&marker, b"").is_ok() {
         eprintln!(
             "lgs: for Tab completion in {}, run `lgs completions install` once.",
@@ -472,8 +557,10 @@ mod tests {
     fn env_in(home: &Path) -> Env {
         Env {
             home: home.to_path_buf(),
-            xdg_data: home.join(".local/share"),
+            bash_dir: home.join(".local/share/bash-completion/completions"),
             xdg_config: home.join(".config"),
+            cache: home.join(".cache/logos-scaffold"),
+            omz: home.join(".oh-my-zsh"),
             zsh_fpath: Vec::new(),
         }
     }
@@ -518,30 +605,106 @@ mod tests {
         );
     }
 
+    /// The automatic route only writes under $HOME, even where a shared
+    /// directory is writable (root, Homebrew); `install` may use that one.
     #[test]
-    fn zsh_uses_a_writable_fpath_dir_else_needs_install() {
+    fn zsh_auto_stays_under_home_and_install_may_use_a_shared_dir() {
         let home = tempfile::tempdir().unwrap();
+        let shared = tempfile::tempdir().unwrap();
         let mut env = env_in(home.path());
-        assert!(auto_plan(Shell::Zsh, &env).is_none() || std::env::var_os("ZSH").is_some());
+        assert!(auto_plan(Shell::Zsh, &env).is_none());
 
-        let site = home.path().join("site-functions");
-        fs::create_dir_all(&site).unwrap();
-        env.zsh_fpath = vec![home.path().join("missing"), site.clone()];
-        if std::env::var_os("ZSH").is_none() {
-            assert_eq!(
-                auto_plan(Shell::Zsh, &env).unwrap().files,
-                vec![site.join("_lgs")]
-            );
-        }
+        let in_home = home.path().join("my-functions");
+        fs::create_dir_all(&in_home).unwrap();
+        env.zsh_fpath = vec![
+            shared.path().to_path_buf(),
+            home.path().join("missing"),
+            in_home.clone(),
+        ];
+        assert_eq!(
+            auto_plan(Shell::Zsh, &env).unwrap().files,
+            vec![in_home.join("_lgs")],
+            "a writable directory outside $HOME is skipped"
+        );
+
+        env.zsh_fpath = vec![shared.path().to_path_buf()];
+        assert!(auto_plan(Shell::Zsh, &env).is_none());
+        let plan = install_plan(Shell::Zsh, &env).unwrap();
+        assert_eq!(plan.files, vec![shared.path().join("_lgs")]);
+        assert!(plan.rc.is_none());
+        assert!(
+            fs::read_dir(shared.path()).unwrap().next().is_none(),
+            "choosing a directory writes nothing into it"
+        );
 
         env.zsh_fpath.clear();
-        if std::env::var_os("ZSH").is_none() {
-            let plan = install_plan(Shell::Zsh, &env).unwrap();
-            assert_eq!(plan.files, vec![home.path().join(".zfunc/_lgs")]);
-            let (rc, block) = plan.rc.unwrap();
-            assert_eq!(rc, home.path().join(".zshrc"));
-            assert!(block.starts_with("fpath=(~/.zfunc $fpath)"));
-        }
+        let plan = install_plan(Shell::Zsh, &env).unwrap();
+        assert_eq!(plan.files, vec![home.path().join(".zfunc/_lgs")]);
+        let (rc, block) = plan.rc.unwrap();
+        assert_eq!(rc, home.path().join(".zshrc"));
+        assert!(block.starts_with("fpath=(~/.zfunc $fpath)"));
+
+        // oh-my-zsh installed under $HOME wins; one installed system-wide is
+        // not an automatic target.
+        fs::create_dir_all(&env.omz).unwrap();
+        fs::write(env.omz.join("oh-my-zsh.sh"), "").unwrap();
+        assert_eq!(
+            auto_plan(Shell::Zsh, &env).unwrap().files,
+            vec![env.omz.join("completions/_lgs")]
+        );
+        env.omz = shared.path().to_path_buf();
+        fs::write(env.omz.join("oh-my-zsh.sh"), "").unwrap();
+        assert!(auto_plan(Shell::Zsh, &env).is_none());
+    }
+
+    /// bash-completion's own override wins, as bash-completion resolves it.
+    #[test]
+    fn bash_follows_bash_completion_user_dir_but_only_under_home_automatically() {
+        let home = tempfile::tempdir().unwrap();
+        let mut env = env_in(home.path());
+        env.bash_dir = home.path().join("bc/completions");
+        assert_eq!(
+            auto_plan(Shell::Bash, &env).unwrap().files[0],
+            home.path().join("bc/completions/lgs")
+        );
+        env.bash_dir = PathBuf::from("/etc/somewhere/completions");
+        assert!(auto_plan(Shell::Bash, &env).is_none());
+        assert_eq!(
+            install_plan(Shell::Bash, &env).unwrap().files[0],
+            PathBuf::from("/etc/somewhere/completions/lgs")
+        );
+    }
+
+    /// The record makes the steady state cheap and keeps files `install` put
+    /// anywhere (here: ~/.zfunc) current after an upgrade.
+    #[test]
+    fn the_record_is_versioned_and_lists_installed_files() {
+        let home = tempfile::tempdir().unwrap();
+        let env = env_in(home.path());
+        assert_eq!(read_record(&env, Shell::Zsh), None);
+        let file = home.path().join(".zfunc/_lgs");
+        write_record(&env, Shell::Zsh, std::slice::from_ref(&file));
+        assert_eq!(read_record(&env, Shell::Zsh), Some(vec![file.clone()]));
+        write_record(&env, Shell::Fish, &[]);
+        assert_eq!(read_record(&env, Shell::Fish), Some(vec![]));
+
+        fs::write(env.record_path(Shell::Zsh), "0.0.1\n/x\n").unwrap();
+        assert_eq!(
+            read_record(&env, Shell::Zsh),
+            None,
+            "older version: resolve again"
+        );
+    }
+
+    #[test]
+    fn the_hint_is_shown_once_and_never_in_quiet_mode() {
+        let home = tempfile::tempdir().unwrap();
+        let env = env_in(home.path());
+        let marker = env.cache.join("completions-hint-shown");
+        hint_once(Shell::Zsh, &env, true);
+        assert!(!marker.exists(), "quiet: no hint, and none used up");
+        hint_once(Shell::Zsh, &env, false);
+        assert!(marker.exists());
     }
 
     #[test]
@@ -550,7 +713,7 @@ mod tests {
         let env = env_in(home.path());
         let plan = auto_plan(Shell::Fish, &env).unwrap();
         assert!(apply(Shell::Fish, &plan).unwrap());
-        assert!(up_to_date(&plan));
+        assert!(up_to_date(&plan.files));
         assert!(
             !apply(Shell::Fish, &plan).unwrap(),
             "second apply changes nothing"
@@ -558,9 +721,9 @@ mod tests {
 
         // An older scaffold's script is refreshed.
         fs::write(&plan.files[0], format!("# x\n# {STAMP} 0.0.1\nold\n")).unwrap();
-        assert!(!up_to_date(&plan));
+        assert!(!up_to_date(&plan.files));
         assert!(apply(Shell::Fish, &plan).unwrap());
-        assert!(up_to_date(&plan));
+        assert!(up_to_date(&plan.files));
 
         // A file someone else wrote is left alone.
         fs::write(&plan.files[1], "complete -c logos-scaffold -f\n").unwrap();

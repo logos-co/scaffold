@@ -938,17 +938,25 @@ version changes.
 
 The boundary is what makes this acceptable to do unasked:
 
-- Only completion directories are written, never an rc file:
-  bash-completion's user directory, fish's `completions`, oh-my-zsh's
-  `completions`, or a zsh `fpath` directory the user can already write (for
-  example Homebrew's `site-functions`).
+- Only completion directories under `$HOME` are written, never an rc file and
+  never anything outside the user's home: bash-completion's user directory
+  (as bash-completion resolves it, `BASH_COMPLETION_USER_DIR` included),
+  fish's `completions`, oh-my-zsh's `completions`, or a writable zsh `fpath`
+  directory under `$HOME`. This holds as root too, where system completion
+  directories are writable: a container's unrelated `lgs --version` must not
+  install machine-wide. Writability is asked of the kernel (`access(2)`), not
+  probed by creating files.
 - A file without scaffold's version stamp is never overwritten.
-- It never fails or slows a command: the common case is one small file read,
-  and errors are swallowed.
-- Scripts, CI and pipes never trigger it, and
-  `LOGOS_SCAFFOLD_NO_AUTO_COMPLETIONS=1` turns it off.
+- It never fails or slows a command. A record in the user's cache names the
+  installed files (or that there is no automatic place), so the steady state
+  is one small file read plus a stamp check, with no `zsh` subprocess.
+- It is silent under `-q` / `LOGOS_SCAFFOLD_QUIET`, scripts, CI and pipes
+  never trigger it, and `LOGOS_SCAFFOLD_NO_AUTO_COMPLETIONS=1` turns it off.
 
-Where a shell has no such directory (plain zsh on Linux, bash without the
+Where a shell has no such directory (zsh without oh-my-zsh, bash without the
 bash-completion package), `lgs` prints a one-time hint and
-`lgs completions install` adds a single marked block to `~/.zshrc` or
-`~/.bashrc`: the rc change is always an explicit user action.
+`lgs completions install` takes over: it may use a shared directory the shell
+loads (Homebrew's `site-functions`) or add a single marked block to
+`~/.zshrc` or `~/.bashrc`, printing the paths first with `--dry-run`. Anything
+outside `$HOME` and any rc change is an explicit user action. Later runs keep
+the files `install` chose current, since the user chose them.

@@ -135,13 +135,14 @@ enum Commands {
         about = "Tab completion: installed automatically; `install` it, or print a script",
         long_about = "Tab completion for `lgs` and `logos-scaffold`.\n\n\
                       Running `lgs` in an interactive terminal installs (and, after an upgrade, \
-                      refreshes) the completion script for your shell wherever that shell already \
-                      loads completions from, so usually there is nothing to do: open a new \
-                      terminal and press Tab. Set LOGOS_SCAFFOLD_NO_AUTO_COMPLETIONS=1 to turn \
-                      that off.\n\n\
-                      `lgs completions install` does the same on demand and, when your shell \
-                      needs it (zsh without a writable fpath directory, bash without the \
-                      bash-completion package), adds one marked block to ~/.zshrc or ~/.bashrc.\n\n\
+                      refreshes) the completion script for your shell in a directory under your \
+                      home that the shell already loads completions from, so usually there is \
+                      nothing to do: open a new terminal and press Tab. It never writes outside \
+                      your home; -q keeps it silent; LOGOS_SCAFFOLD_NO_AUTO_COMPLETIONS=1 turns \
+                      it off.\n\n\
+                      `lgs completions install` does it on demand where that is not enough: it may \
+                      use a shared directory the shell loads (Homebrew's zsh site-functions), or \
+                      add one marked block to ~/.zshrc or ~/.bashrc.\n\n\
                       `lgs completions <bash|zsh|fish>` prints the script, to install it yourself."
     )]
     #[command(after_long_help = EXAMPLES_COMPLETIONS)]
@@ -231,10 +232,13 @@ enum CompletionsShell {
     Zsh,
     #[command(
         about = "Print fish completion script to stdout",
-        long_about = "Print fish completion script to stdout.\n\n\
-                      The generated script completes both `lgs` and `logos-scaffold`.\n\n\
-                      Install:\n\n    \
-                      lgs completions fish > ~/.config/fish/completions/lgs.fish"
+        long_about = "Print fish completion scripts to stdout: one for `lgs`, then one for \
+                      `logos-scaffold`.\n\n\
+                      fish loads completions per command name, so the easy way is \
+                      `lgs completions install --shell fish`, which writes both files to \
+                      ~/.config/fish/completions/. Saved as a single lgs.fish, the \
+                      `logos-scaffold` completions only load after you have completed `lgs` once \
+                      in that shell."
     )]
     Fish,
     #[command(
@@ -242,10 +246,13 @@ enum CompletionsShell {
         long_about = "Install Tab completion for your shell, detected from $SHELL unless \
                       `--shell` says otherwise.\n\n\
                       The script goes where the shell already loads completions from \
-                      (bash-completion's user directory, ~/.config/fish/completions, a writable \
-                      zsh fpath directory or oh-my-zsh's completions). Only when there is no such \
-                      place does it also add a marked block to ~/.zshrc (fpath + compinit) or \
-                      ~/.bashrc (source the script). Safe to re-run.",
+                      (bash-completion's user directory, honouring BASH_COMPLETION_USER_DIR; \
+                      ~/.config/fish/completions; oh-my-zsh's completions or the first writable \
+                      zsh fpath directory, which may be shared, e.g. Homebrew's \
+                      site-functions). Only when there is no such place does it also add a \
+                      marked block to ~/.zshrc (fpath + compinit) or ~/.bashrc (source the \
+                      script). The paths are printed; --dry-run shows them first. Safe to re-run; \
+                      later `lgs` runs keep these files current.",
         after_long_help = EXAMPLES_COMPLETIONS_INSTALL
     )]
     Install(CompletionsInstallArgs),
@@ -1286,7 +1293,8 @@ pub(crate) fn run(args: Vec<String>) -> DynResult<()> {
             clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion => {
                 print!("{err}");
                 // `lgs --help` is often the first thing a newcomer runs.
-                crate::commands::completions::auto_install();
+                let quiet = args.iter().any(|a| a == "-q" || a == "--quiet");
+                crate::commands::completions::auto_install(quiet);
                 return Ok(());
             }
             _ => {
@@ -1309,7 +1317,7 @@ pub(crate) fn run(args: Vec<String>) -> DynResult<()> {
         cli.command,
         Some(Commands::Completions(_)) | Some(Commands::SelfTest(_))
     ) {
-        crate::commands::completions::auto_install();
+        crate::commands::completions::auto_install(cli.quiet);
     }
 
     match cli.command {
