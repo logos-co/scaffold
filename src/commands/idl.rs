@@ -27,8 +27,8 @@ pub(crate) fn build_idl_for_current_project() -> DynResult<()> {
     if project.config.framework.kind != FRAMEWORK_KIND_SPEL {
         bail!(
             "`build idl` only applies to `spel` projects; this one has framework.kind = `{}`.\n\
-             Use `logos-scaffold build` for the framework-agnostic build, or start a SPEL \
-             project with `logos-scaffold new <name> --template spel`.",
+             Use `lgs build` for the framework-agnostic build, or start a SPEL \
+             project with `lgs new <name> --template spel`.",
             project.config.framework.kind
         );
     }
@@ -42,7 +42,7 @@ pub(crate) fn build_spel_idl(project: &Project) -> DynResult<()> {
     let spel = resolve_repo_path(project, &project.config.spel, "spel")?.join(SPEL_BIN_REL_PATH);
     if !spel.exists() {
         bail!(
-            "vendored spel binary not found at `{}`\nNext step: run `logos-scaffold setup` to build it.",
+            "vendored spel binary not found at `{}`\nNext step: run `lgs setup` to build it.",
             spel.display()
         );
     }

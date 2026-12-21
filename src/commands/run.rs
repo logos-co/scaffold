@@ -176,7 +176,7 @@ fn run_pipeline_once(project: &Project, params: &PipelineParams) -> DynResult<()
             bail!(
                 "{message}\n\
                  Run aborted before deploy to avoid deploying with uncertain funding.\n\
-                 Hint: retry `logos-scaffold run` or run `logos-scaffold wallet topup` manually."
+                 Hint: retry `lgs run` or run `lgs wallet topup` manually."
             );
         }
     }
@@ -684,7 +684,7 @@ fn ensure_localnet(project: &Project, timeout_sec: u64) -> DynResult<()> {
             bail!(
                 "localnet port is in use by another process (pid={pid_display}).\n\
                  This may be a sequencer from another project.\n\
-                 Stop it first with `logos-scaffold localnet stop` (or `kill {pid_display}`)."
+                 Stop it first with `lgs localnet stop` (or `kill {pid_display}`)."
             );
         }
         _ => cmd_localnet(LocalnetAction::Start { timeout_sec }),

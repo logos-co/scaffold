@@ -690,8 +690,7 @@ fn collect_build_evidence(
     discovered_binaries.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
 
     BuildEvidenceReport {
-        note: "No build commands were executed by `logos-scaffold report`; this is metadata only."
-            .to_string(),
+        note: "No build commands were executed by `lgs report`; this is metadata only.".to_string(),
         workspace_target_exists: workspace_target.exists(),
         workspace_target_modified_unix: file_mtime_unix(&workspace_target),
         guest_programs,

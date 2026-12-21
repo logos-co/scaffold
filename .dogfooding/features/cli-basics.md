@@ -23,6 +23,11 @@ scenarios:
     priority: P2
     provenance: inferred
     source: user 2026-11-13
+  - id: CLI-009
+    title: The short name `lgs` is visible wherever users look
+    priority: P2
+    provenance: confirmed
+    source: user 2026-12-17
 retired: [CLI-002, CLI-004, CLI-005, CLI-007]
 ---
 
@@ -35,7 +40,8 @@ Related: [Diagnostics](diagnostics.md), [Project creation](project-creation.md).
 ## CLI-001 — Help, version and unknown commands
 
 ### Expected
-`--help`, `help` and a bare invocation print the same usage. `help <command>` prints exactly
+`--help`, `help` and a bare invocation print the same usage, which opens by saying `lgs` is
+the short name for `logos-scaffold`. `help <command>` prints exactly
 what `<command> --help` prints. `--version` matches `Cargo.toml` under both binary names.
 Every top-level command answers `--help` with exit 0 and touches nothing on disk, including
 `new`/`create` (no `--help/` directory) and `spel`, which scaffold intercepts before the
@@ -54,6 +60,8 @@ None. Step 3 makes its own empty directory.
 
 ### Success criteria
 - Step 1 prints the same version three times.
+- Step 2's `--help` output has the line ``\`lgs\` is the short name for \`logos-scaffold\```
+  above `Usage:`.
 - Every `diff` in step 2 prints nothing, and `help test-node start` shows
   `Usage: logos-scaffold test-node start`.
 - Step 3: every command exits 0 and `ls -A` prints nothing. `examples=0` appears only for
@@ -117,3 +125,29 @@ Bash (`PIPESTATUS`). A project with BUILD-001 done for step 2.
 - Steps 1 and 2: every status is 141 or 0 (0 when the whole output fit in the pipe before
   `head` exited), never 101 or 1, and every `stderr=[...]` is empty.
 - Step 3: every status is 141 or 1 (1 when the error fit in the pipe), never 101.
+
+## CLI-009 — The short name `lgs` is visible wherever users look
+
+### Expected
+Someone who installed `logos-scaffold` learns about `lgs` without reading the docs. `--help`
+opens by saying `lgs` is the short name. Run as `logos-scaffold` in a terminal, the first
+command prints a one-time `tip: \`lgs\` is the short name for \`logos-scaffold\` …` on
+stderr; later runs, runs as `lgs`, quiet runs (`-q`, `LOGOS_SCAFFOLD_QUIET=1`) and
+non-interactive runs print nothing. Every hint and
+next step the CLI prints names `lgs` (`Run \`lgs setup\``, `lgs localnet start`, …), except
+the outside-a-project and `init` hints, which follow the invoked name.
+
+### Preconditions
+A throwaway `HOME` (`H=$(mktemp -d)`), and `script` (util-linux) to give the command a
+terminal. A CREATE-001 project for step 3.
+
+### Steps
+1. `for i in 1 2; do script -qec "env -u CI HOME=$H LOGOS_SCAFFOLD_NO_AUTO_COMPLETIONS=1 ${SCAFFOLD_BIN%/*}/logos-scaffold --version" /dev/null; done`
+2. `H2=$(mktemp -d); script -qec "env -u CI HOME=$H2 LOGOS_SCAFFOLD_NO_AUTO_COMPLETIONS=1 ${SCAFFOLD_BIN%/*}/lgs --version" /dev/null; env HOME=$H2 ${SCAFFOLD_BIN%/*}/logos-scaffold --version; ls -A $H2`
+3. In the project with localnet stopped: `"$SCAFFOLD_BIN" doctor 2>&1 | grep -c 'logos-scaffold '; "$SCAFFOLD_BIN" doctor 2>&1 | grep -c 'lgs '`
+
+### Success criteria
+- Step 1: the tip appears on the first run only.
+- Step 2 prints no tip and `ls` lists nothing.
+- Step 3: the first count is `0` (no `logos-scaffold <command>` hint) and the second is
+  non-zero.

@@ -16,7 +16,7 @@
 //! 3. `lgs completions <shell>` prints the script, for anything else.
 
 use std::fs;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -529,8 +529,8 @@ pub(crate) fn auto_install(quiet: bool) {
 }
 
 fn auto_install_wanted() -> bool {
-    let off = |var: &str| std::env::var_os(var).is_some_and(|v| !v.is_empty() && v != "0");
-    !off(NO_AUTO_ENV) && !off("CI") && io::stdin().is_terminal() && io::stderr().is_terminal()
+    let off = std::env::var_os(NO_AUTO_ENV).is_some_and(|v| !v.is_empty() && v != "0");
+    !off && super::onboarding::interactive()
 }
 
 /// A shell with no automatic place needs `lgs completions install`; say so

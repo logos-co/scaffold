@@ -67,7 +67,8 @@ Freshly built `$SCAFFOLD_BIN`, a writable `$SCRATCH_ROOT`, and network access: t
 3. `ls dogfood-default/src/bin; grep -n 'risc0\|rev = ' dogfood-default/Cargo.toml; cat dogfood-default/rust-toolchain.toml`
 
 ### Success criteria
-- Exit 0, and the output names the path, LEZ pin and cache root.
+- Exit 0, and the output names the path, LEZ pin and cache root, then `Next steps:` with
+  `cd dogfood-default` and `lgs run`.
 - `scaffold.toml` says `version = "0.3.0"`, has `[wallet]` with `home_dir`, and has neither
   `[circuits]` nor a `binary =` line.
 - `src/bin/` contains LEZ's six `run_hello_world*.rs` runners, every LEZ git dependency

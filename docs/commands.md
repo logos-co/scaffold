@@ -1,7 +1,8 @@
 # Command reference
 
-Every command works under both binary names: `logos-scaffold` and the shorter
-alias `lgs`. They are functionally identical.
+`cargo install logos-scaffold` installs one command under two names:
+`logos-scaffold` and the short `lgs`. They are identical; this reference, the
+CLI's `--help` and its hints use `lgs`.
 
 Each subcommand documents copy-paste examples under `--help`:
 
@@ -13,23 +14,23 @@ lgs test-node start --help
 Global `-q` / `--quiet` (or `LOGOS_SCAFFOLD_QUIET=1`) suppresses echoed
 external commands.
 
-The flags below were verified against `logos-scaffold 0.6.0`. `--help` is
+The flags below were verified against logos-scaffold 0.6.0. `--help` is
 always authoritative.
 
 ## Create or adopt a project
 
 ```bash
-logos-scaffold create <name> [--template NAME] [--vendor-deps] [--lez-path PATH] [--cache-root PATH]
-logos-scaffold new <name> [--template NAME] [--vendor-deps] [--lez-path PATH] [--cache-root PATH]
-logos-scaffold init [--dry-run] [--no-backup]
+lgs create <name> [--template NAME] [--vendor-deps] [--lez-path PATH] [--cache-root PATH]
+lgs new <name> [--template NAME] [--vendor-deps] [--lez-path PATH] [--cache-root PATH]
+lgs init [--dry-run] [--no-backup]
 ```
 
 ## Set up, build, generate
 
 ```bash
-logos-scaffold setup
-logos-scaffold build [project-path] [--guest <local|docker>]
-logos-scaffold build idl [project-path]
+lgs setup
+lgs build [project-path] [--guest <local|docker>]
+lgs build idl [project-path]
 ```
 
 `--guest` overrides `[build].guest` for one invocation. See
@@ -39,23 +40,23 @@ the durable setting and what each mode costs.
 ## Run the local sequencer
 
 ```bash
-logos-scaffold localnet start [--timeout-sec N]
-logos-scaffold localnet stop
-logos-scaffold localnet status [--json]
-logos-scaffold localnet logs [--tail N] [--json]
-logos-scaffold localnet reset (--yes | --dry-run) [--reset-wallet] [--verify-timeout-sec N]
+lgs localnet start [--timeout-sec N]
+lgs localnet stop
+lgs localnet status [--json]
+lgs localnet logs [--tail N] [--json]
+lgs localnet reset (--yes | --dry-run) [--reset-wallet] [--verify-timeout-sec N]
 ```
 
 ## Deploy
 
 ```bash
-logos-scaffold deploy [program-name] [--program-path PATH] [--json]
+lgs deploy [program-name] [--program-path PATH] [--json]
 ```
 
 ## The inner loop
 
 ```bash
-logos-scaffold run [--profile NAME] [--reset | --no-reset] [--post-deploy <cmd>...] [--no-post-deploy] [--watch] [--watch-debounce-ms MS] [--localnet-timeout N]
+lgs run [--profile NAME] [--reset | --no-reset] [--post-deploy <cmd>...] [--no-post-deploy] [--watch] [--watch-debounce-ms MS] [--localnet-timeout N]
 ```
 
 See [configuration.md](./configuration.md) for `[run]` profiles, post-deploy
@@ -64,17 +65,17 @@ hooks, and watch mode.
 ## Wallet
 
 ```bash
-logos-scaffold wallet list [--long] [--json]
-logos-scaffold wallet topup [<address> | --address <address-ref>] [--dry-run] [--json]
-logos-scaffold wallet default set <address-ref>
-logos-scaffold wallet default set --address <address-ref>
-logos-scaffold wallet -- <wallet-command...>
+lgs wallet list [--long] [--json]
+lgs wallet topup [<address> | --address <address-ref>] [--dry-run] [--json]
+lgs wallet default set <address-ref>
+lgs wallet default set --address <address-ref>
+lgs wallet -- <wallet-command...>
 ```
 
 ## Pass through to `spel`
 
 ```bash
-logos-scaffold spel -- <spel-command...>
+lgs spel -- <spel-command...>
 ```
 
 ## Test nodes
@@ -87,47 +88,47 @@ directory under `.scaffold/test-nodes/<id>`.
 Lifecycle:
 
 ```bash
-logos-scaffold test-node pins [--project DIR] [--lez-source URL|DIR] [--lez-ref REF] [--json]
-logos-scaffold test-node prepare [--project DIR] [--cache-root DIR] [--lez-source URL|DIR] [--lez-ref REF] [--json]
-logos-scaffold test-node doctor [--project DIR] [--json]
-logos-scaffold test-node start [--project DIR] [--state DIR] [--port N] [--work-dir DIR] [--preserve-work-dir] [--timeout-sec N] [--block-create-timeout-ms MS] [--retry-pending-blocks-timeout-ms MS] [--json]
-logos-scaffold test-node status --node <id|dir> [--json]
-logos-scaffold test-node stop --node <id|dir> [--preserve-work-dir]
-logos-scaffold test-node run [--project DIR] [--state DIR] [--timeout-sec N] [--block-create-timeout-ms MS] [--retry-pending-blocks-timeout-ms MS] [--serial | --parallel N] -- <command...>
+lgs test-node pins [--project DIR] [--lez-source URL|DIR] [--lez-ref REF] [--json]
+lgs test-node prepare [--project DIR] [--cache-root DIR] [--lez-source URL|DIR] [--lez-ref REF] [--json]
+lgs test-node doctor [--project DIR] [--json]
+lgs test-node start [--project DIR] [--state DIR] [--port N] [--work-dir DIR] [--preserve-work-dir] [--timeout-sec N] [--block-create-timeout-ms MS] [--retry-pending-blocks-timeout-ms MS] [--json]
+lgs test-node status --node <id|dir> [--json]
+lgs test-node stop --node <id|dir> [--preserve-work-dir]
+lgs test-node run [--project DIR] [--state DIR] [--timeout-sec N] [--block-create-timeout-ms MS] [--retry-pending-blocks-timeout-ms MS] [--serial | --parallel N] -- <command...>
 ```
 
 Transactions:
 
 ```bash
-logos-scaffold test-node tx submit --url URL --file PATH [--encoding borsh-base64|borsh] [--json]
-logos-scaffold test-node tx wait --url URL --hash HASH [--after-block N] [--timeout-sec N] [--json]
-logos-scaffold test-node tx submit-and-wait --url URL --file PATH [--encoding borsh-base64|borsh] [--timeout-sec N] [--json]
+lgs test-node tx submit --url URL --file PATH [--encoding borsh-base64|borsh] [--json]
+lgs test-node tx wait --url URL --hash HASH [--after-block N] [--timeout-sec N] [--json]
+lgs test-node tx submit-and-wait --url URL --file PATH [--encoding borsh-base64|borsh] [--timeout-sec N] [--json]
 ```
 
 Blocks and clock:
 
 ```bash
-logos-scaffold test-node blocks head --url URL [--json]
-logos-scaffold test-node blocks range --url URL --from N --to N [--json]
-logos-scaffold test-node blocks wait --url URL --after N [--count N] [--timeout-sec N] [--json]
-logos-scaffold test-node clock read --url URL [--json]
-logos-scaffold test-node clock wait-stable --url URL [--samples N] [--timeout-sec N] [--json]
+lgs test-node blocks head --url URL [--json]
+lgs test-node blocks range --url URL --from N --to N [--json]
+lgs test-node blocks wait --url URL --after N [--count N] [--timeout-sec N] [--json]
+lgs test-node clock read --url URL [--json]
+lgs test-node clock wait-stable --url URL [--samples N] [--timeout-sec N] [--json]
 ```
 
 Account and proof reads:
 
 ```bash
-logos-scaffold test-node account get --url URL --account-id ID [--at-block N] [--json]
-logos-scaffold test-node account batch-get --url URL --account-id ID... [--at-block N] [--json]
-logos-scaffold test-node proof get --url URL --commitment HEX|BASE58 [--at-block N] [--json]
-logos-scaffold test-node snapshot accounts --url URL --account-id ID... --output PATH [--json]
+lgs test-node account get --url URL --account-id ID [--at-block N] [--json]
+lgs test-node account batch-get --url URL --account-id ID... [--at-block N] [--json]
+lgs test-node proof get --url URL --commitment HEX|BASE58 [--at-block N] [--json]
+lgs test-node snapshot accounts --url URL --account-id ID... --output PATH [--json]
 ```
 
 State snapshots and seeding:
 
 ```bash
-logos-scaffold test-node state schema [--project DIR] [--json]
-logos-scaffold test-node state seed [--project DIR] --input PATH [--output DIR] [--json]
+lgs test-node state schema [--project DIR] [--json]
+lgs test-node state seed [--project DIR] --input PATH [--output DIR] [--json]
 ```
 
 The same surface is available in Rust via
@@ -136,17 +137,17 @@ The same surface is available in Rust via
 ## Basecamp
 
 ```bash
-logos-scaffold basecamp setup
-logos-scaffold basecamp modules [--path PATH]... [--flake REF]... [--show]
-logos-scaffold basecamp install [--print-output]
-logos-scaffold basecamp launch <profile> [--log-file[=PATH]]
-logos-scaffold basecamp develop <module> [--dev-shell ATTR]
-logos-scaffold basecamp build [--variant lgx|lgx-portable|all] [--module NAME]
-logos-scaffold basecamp build-portable [--module NAME]
-logos-scaffold basecamp run <module> [--host standalone]
-logos-scaffold basecamp paths <profile> [--json]
-logos-scaffold basecamp doctor [--json]
-logos-scaffold basecamp docs
+lgs basecamp setup
+lgs basecamp modules [--path PATH]... [--flake REF]... [--show]
+lgs basecamp install [--print-output]
+lgs basecamp launch <profile> [--log-file[=PATH]]
+lgs basecamp develop <module> [--dev-shell ATTR]
+lgs basecamp build [--variant lgx|lgx-portable|all] [--module NAME]
+lgs basecamp build-portable [--module NAME]
+lgs basecamp run <module> [--host standalone]
+lgs basecamp paths <profile> [--json]
+lgs basecamp doctor [--json]
+lgs basecamp docs
 ```
 
 Project contract for modules: [basecamp-module-requirements.md](./basecamp-module-requirements.md).
@@ -154,17 +155,17 @@ Project contract for modules: [basecamp-module-requirements.md](./basecamp-modul
 ## Dashboard
 
 ```bash
-logos-scaffold tui
+lgs tui
 ```
 
 ## Diagnostics
 
 ```bash
-logos-scaffold doctor [--json]
-logos-scaffold report [--out PATH] [--tail N]
-logos-scaffold completions install [--shell bash|zsh|fish] [--dry-run]
-logos-scaffold completions <bash|zsh|fish>
-logos-scaffold help [COMMAND]...   # same text as `[COMMAND]... --help`
+lgs doctor [--json]
+lgs report [--out PATH] [--tail N]
+lgs completions install [--shell bash|zsh|fish] [--dry-run]
+lgs completions <bash|zsh|fish>
+lgs help [COMMAND]...   # same text as `[COMMAND]... --help`
 ```
 
 ## Command semantics
@@ -172,7 +173,7 @@ logos-scaffold help [COMMAND]...   # same text as `[COMMAND]... --help`
 - `create` and `new` are aliases.
 - `new` / `create` take `--template default` (the bare LEZ template, also the default) or `--template spel`. The default template is LEZ's own `examples/program_deployment` at the pinned LEZ, plus a scaffold overlay (a standalone workspace `Cargo.toml`, `rust-toolchain.toml`, `README.md`); `--template spel` runs the pinned `spel init`.
 - `init` writes `scaffold.toml` (schema v0.3.0) with defaults into the current directory so an existing project can use the scaffold workflow. It creates `.scaffold/{state,logs}` and appends `.scaffold` to `.gitignore`. When `scaffold.toml` is at the previous schema (v0.2.0, written by scaffold 0.4/0.5), `init` migrates it in place via `toml_edit`, so comments, key ordering, and unrelated sections survive: every `[repos.*]` pin on scaffold's default source moves to this release's stack (LEZ `v0.4.1`, spel `v0.8.1`, basecamp `0.4.2` and its `lgpm`), a scaffold-captured `[modules.delivery_module]` flake moves to the current default, and `[circuits]`, `[framework].version` and `[framework.idl]` are dropped. Pins on another source (a fork) are left alone, with a hint. Older schemas are refused with a pointer to scaffold 0.5.x, and a `framework.kind = "lez-framework"` file with a porting hint. Migrations write a `scaffold.toml.bak` next to the original by default (skip with `--no-backup`); preview either form with `--dry-run`. Already-current configs succeed, leave `scaffold.toml` unchanged, and refresh the shipped AI skills. Run `setup` next after a fresh init or migration.
-- `setup` syncs LEZ and `spel` to their pinned commits (read from `[repos.lez]` / `[repos.spel]`), builds LEZ's standalone `sequencer_service` and `wallet` in one cargo invocation (`--features sequencer_service/standalone`: the sequencer's Logos Blockchain client is a mock, so no blockchain node is needed) and the `spel` CLI, and prepares the project wallet: it writes `.scaffold/wallet/wallet_config.json` pointed at `[localnet].port`, imports the localnet's genesis-funded dev account (the source `wallet topup` transfers from), and, when no default is set, creates a fresh public account labelled `default` and records it in `.scaffold/state/wallet.state`. None of that needs a running sequencer. The wallet storage password is `LOGOS_SCAFFOLD_WALLET_PASSWORD`, default empty (an unencrypted local dev wallet; see [SECURITY.md](../SECURITY.md)). All binaries are project-local and are not installed to PATH — use `logos-scaffold wallet ...` / `logos-scaffold spel -- ...` to interact with them. By default `[repos.lez].path` / `[repos.spel].path` are empty in `scaffold.toml`; the on-disk location is resolved at runtime from `<cache_root>/repos/<name>/<pin>` (`<pin>-src-<hash>` when `[repos.<name>].source` is not scaffold's default, e.g. after `create --lez-path`, so projects on the same pin but different sources never share a checkout; `basecamp setup` keys `repos/basecamp/` the same way, and `test-node` resolves a `--lez-path` source to that same cache copy), so the file is portable across machines and CI. `--vendor-deps` projects keep relative `.scaffold/repos/{lez,spel}` literals; an explicit absolute `path` set in `scaffold.toml` is honored as-is.
+- `setup` syncs LEZ and `spel` to their pinned commits (read from `[repos.lez]` / `[repos.spel]`), builds LEZ's standalone `sequencer_service` and `wallet` in one cargo invocation (`--features sequencer_service/standalone`: the sequencer's Logos Blockchain client is a mock, so no blockchain node is needed) and the `spel` CLI, and prepares the project wallet: it writes `.scaffold/wallet/wallet_config.json` pointed at `[localnet].port`, imports the localnet's genesis-funded dev account (the source `wallet topup` transfers from), and, when no default is set, creates a fresh public account labelled `default` and records it in `.scaffold/state/wallet.state`. None of that needs a running sequencer. The wallet storage password is `LOGOS_SCAFFOLD_WALLET_PASSWORD`, default empty (an unencrypted local dev wallet; see [SECURITY.md](../SECURITY.md)). All binaries are project-local and are not installed to PATH — use `lgs wallet ...` / `lgs spel -- ...` to interact with them. By default `[repos.lez].path` / `[repos.spel].path` are empty in `scaffold.toml`; the on-disk location is resolved at runtime from `<cache_root>/repos/<name>/<pin>` (`<pin>-src-<hash>` when `[repos.<name>].source` is not scaffold's default, e.g. after `create --lez-path`, so projects on the same pin but different sources never share a checkout; `basecamp setup` keys `repos/basecamp/` the same way, and `test-node` resolves a `--lez-path` source to that same cache copy), so the file is portable across machines and CI. `--vendor-deps` projects keep relative `.scaffold/repos/{lez,spel}` literals; an explicit absolute `path` set in `scaffold.toml` is honored as-is.
 - `build [project-path]` runs `setup` and then `cargo build --workspace`. When the project has a `methods/Cargo.toml`, it then builds the risc0 guest programs using the strategy in `[build].guest` — `docker` (default) with the pinned `risczero/risc0-guest-builder` container for a reproducible ELF, or `local` with the host toolchain. `--guest <local|docker>` overrides the config for one run. Spel projects (`framework.kind = "spel"`) ignore `[build].guest`: they always build the guest in Docker through `make build` (`cargo risczero build`) and then regenerate the IDL (`make idl`), and `--guest local` prints a note saying so instead of switching to the host toolchain. Guest artefacts from the mode that did *not* run are removed, so the last `build` is unambiguously what `deploy` ships.
 - `deploy [program-name]` deploys one or all guest programs discovered in `methods/guest/src/bin/*.rs` (`guest/src/bin/*.rs` in spel projects) using prebuilt `.bin` artifacts. Artefacts from a deterministic build outrank host-toolchain ones (`.../release/`), which outrank debug builds. Only the deterministic output scaffold itself writes earns that top rank — `target/riscv-guest-docker/.../docker/` in default projects, `guest/target/.../docker/` in spel projects — so a `docker/` leftover elsewhere cannot shadow a fresh `build`; `deploy` names any it ignores in a `note:` on stderr. Each program goes on chain through the vendored `spel deploy <binary> --fee-payer <default account>`, which creates the `program_loader` header and segment accounts, uploads the program, and checks the header landed (spel projects also get the address in `spel.toml`). `deploy` prints `program_id: <address>` — the program's on-chain address, its header account — and records it in `.scaffold/state/deployments.json`. A deploy is paid by the project default account, so it needs funds (`wallet topup`). Use `--json` for machine-readable output: `{"deploys":[…]}` with one entry per attempted program, `--program-path` included (see FURPS R12 for the field contract).
 - `build idl [project-path]` regenerates a SPEL project's IDL by running `make idl` with the vendored `spel` (`spel generate-idl`, IDL v2 from the program's core crate). Other projects have no IDL, and the command says so.

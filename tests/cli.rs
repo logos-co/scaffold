@@ -1148,7 +1148,7 @@ fn localnet_start_fails_when_process_exits_before_ready() {
         // step the message is a dead end: every other `LocalnetError` carries
         // one, and `localnet status` is what names the actual conflict.
         .stderr(predicate::str::contains("<no log output yet>"))
-        .stderr(predicate::str::contains("logos-scaffold localnet status"));
+        .stderr(predicate::str::contains("lgs localnet status"));
 
     assert!(
         !temp.path().join(".scaffold/state/localnet.state").exists(),
@@ -1927,7 +1927,7 @@ fn wallet_topup_errors_when_address_and_default_are_missing() {
         .failure()
         .stderr(
             predicate::str::contains("wallet topup requires a destination address")
-                .and(predicate::str::contains("logos-scaffold wallet list")),
+                .and(predicate::str::contains("lgs wallet list")),
         );
 }
 
@@ -1966,7 +1966,7 @@ fn wallet_topup_shows_sequencer_hint_on_connectivity_failure() {
         .failure()
         .stderr(
             predicate::str::contains("sequencer appears unavailable")
-                .and(predicate::str::contains("logos-scaffold localnet start"))
+                .and(predicate::str::contains("lgs localnet start"))
                 .and(predicate::str::contains("Another project's sequencer")),
         );
 }
@@ -2159,7 +2159,7 @@ fn deploy_missing_binary_shows_build_hint() {
         .failure()
         .stdout(
             predicate::str::contains("missing binary")
-                .and(predicate::str::contains("logos-scaffold build"))
+                .and(predicate::str::contains("lgs build"))
                 .and(predicate::str::contains("Succeeded: 0")),
         );
 }
@@ -2231,7 +2231,7 @@ fn deploy_shows_hint_when_sequencer_is_unreachable_with_configured_addr() {
         .failure()
         .stderr(
             predicate::str::contains("sequencer appears unavailable")
-                .and(predicate::str::contains("logos-scaffold localnet start"))
+                .and(predicate::str::contains("lgs localnet start"))
                 .and(predicate::str::contains("Another project's sequencer")),
         );
 }
@@ -2397,7 +2397,7 @@ fn deploy_fails_with_a_setup_hint_when_spel_is_missing() {
         .failure()
         .stderr(
             predicate::str::contains("vendored spel binary not found")
-                .and(predicate::str::contains("logos-scaffold setup")),
+                .and(predicate::str::contains("lgs setup")),
         );
 }
 
@@ -2818,7 +2818,7 @@ fn spel_proxy_hints_when_binary_missing() {
         .arg("foo.bin")
         .assert()
         .failure()
-        .stderr(predicate::str::contains("logos-scaffold setup"));
+        .stderr(predicate::str::contains("lgs setup"));
 }
 
 #[test]
@@ -2850,9 +2850,8 @@ fn spel_without_dash_dash_suggests_passthrough_form() {
         .assert()
         .failure()
         .stderr(
-            predicate::str::contains("Did you mean").and(predicate::str::contains(
-                "logos-scaffold spel -- program-id",
-            )),
+            predicate::str::contains("Did you mean")
+                .and(predicate::str::contains("lgs spel -- program-id")),
         );
 }
 
@@ -2866,7 +2865,7 @@ fn spel_help_accepts_clap_help_spellings() {
             .success()
             .stdout(
                 predicate::str::contains("Forward arguments to the project-vendored `spel` binary")
-                    .and(predicate::str::contains("logos-scaffold spel --")),
+                    .and(predicate::str::contains("lgs spel --")),
             );
     }
 }
@@ -3298,7 +3297,7 @@ fn basecamp_install_before_setup_emits_hint() {
         .assert()
         .failure()
         .stderr(predicate::str::contains(
-            "basecamp not set up yet; run: logos-scaffold basecamp setup",
+            "basecamp not set up yet; run: lgs basecamp setup",
         ));
 }
 
@@ -3316,7 +3315,7 @@ fn basecamp_launch_before_setup_emits_hint() {
         .assert()
         .failure()
         .stderr(predicate::str::contains(
-            "basecamp not set up yet; run: logos-scaffold basecamp setup",
+            "basecamp not set up yet; run: lgs basecamp setup",
         ));
 }
 
@@ -5103,7 +5102,7 @@ fn load_project_commands_in_stale_schema_project_show_init_hint_not_cd_hint() {
         );
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            stderr.contains("logos-scaffold init"),
+            stderr.contains("lgs init"),
             "lgs {args:?} stderr must point at `init`; got:\n{stderr}"
         );
         assert!(

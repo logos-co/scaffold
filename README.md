@@ -3,6 +3,11 @@
 The command-line toolkit for building, running, and deploying Logos programs
 against a local execution zone.
 
+> **Use `lgs`.** `cargo install logos-scaffold` installs the same command under
+> two names, `logos-scaffold` and the short **`lgs`**. Everything here, every
+> `--help` and every hint the CLI prints uses `lgs`, and Tab completion works
+> for both.
+
 [![crates.io](https://img.shields.io/crates/v/logos-scaffold.svg)](https://crates.io/crates/logos-scaffold)
 [![docs.rs](https://img.shields.io/docsrs/logos-scaffold)](https://docs.rs/logos-scaffold)
 [![CI](https://img.shields.io/github/actions/workflow/status/logos-co/scaffold/ci.yml?branch=master&label=CI)](https://github.com/logos-co/scaffold/actions/workflows/ci.yml)
@@ -119,8 +124,9 @@ From a clone:
 cargo install --path .
 ```
 
-Either way you get two binaries on your PATH: `logos-scaffold` and the shorter
-alias `lgs`. They are functionally identical, so use whichever you prefer.
+Either way you get two binaries on your PATH, `logos-scaffold` and its short
+name `lgs`. They are the same command; the docs, `--help` and every hint use
+`lgs`. Check with `lgs --version`.
 
 ### Tab completion
 
