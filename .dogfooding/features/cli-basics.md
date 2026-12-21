@@ -24,7 +24,7 @@ scenarios:
     provenance: inferred
     source: user 2026-11-13
   - id: CLI-009
-    title: The short name `lgs` is visible wherever users look
+    title: Help and hints name the short `lgs`
     priority: P2
     provenance: confirmed
     source: user 2026-12-17
@@ -126,38 +126,23 @@ Bash (`PIPESTATUS`). A project with BUILD-001 done for step 2.
   `head` exited), never 101 or 1, and every `stderr=[...]` is empty.
 - Step 3: every status is 141 or 1 (1 when the error fit in the pipe), never 101.
 
-## CLI-009 — The short name `lgs` is visible wherever users look
+## CLI-009 — Help and hints name the short `lgs`
 
 ### Expected
-Someone who installed `logos-scaffold` learns about `lgs` without reading the docs. `--help`
-opens by saying `lgs` is the short name. Run as `logos-scaffold` in a terminal, the first
-command prints a one-time `tip: \`lgs\` is the short name for \`logos-scaffold\` …` on
-stderr; later runs, runs as `lgs`, quiet runs (`-q`, `LOGOS_SCAFFOLD_QUIET=1`) and
-non-interactive runs print nothing. Every hint and
-next step the CLI prints names `lgs` (`Run \`lgs setup\``, `lgs localnet start`, …), except
-the outside-a-project and `init` hints, which follow the invoked name.
+Someone who installed `logos-scaffold` learns about `lgs` from the CLI itself: `--help` opens
+by saying `lgs` is the short name (CLI-001), `lgs new` ends with `lgs` next steps (CREATE-001),
+and every hint, remediation and next step the CLI prints names `lgs` (`Run \`lgs setup\``,
+`lgs localnet start`, …), whichever name was typed. Only the outside-a-project and `init`
+hints follow the invoked name.
 
 ### Preconditions
-A throwaway `HOME` (`H=$(mktemp -d)`), and `script` (util-linux) to give the command a
-terminal. A CREATE-001 project for step 3.
+A CREATE-001 project, with localnet stopped so `doctor` has hints to print.
 
 ### Steps
-1. `for i in 1 2; do script -qec "env -u CI HOME=$H LOGOS_SCAFFOLD_NO_AUTO_COMPLETIONS=1 ${SCAFFOLD_BIN%/*}/logos-scaffold --version" /dev/null; done`
-2. `H2=$(mktemp -d); script -qec "env -u CI HOME=$H2 LOGOS_SCAFFOLD_NO_AUTO_COMPLETIONS=1 ${SCAFFOLD_BIN%/*}/lgs --version" /dev/null; env HOME=$H2 ${SCAFFOLD_BIN%/*}/logos-scaffold --version; ls -A $H2`
-3. In the project with localnet stopped:
-   `"$SCAFFOLD_BIN" doctor 2>&1 | grep -cE 'logos-scaffold (setup|run|build|doctor|localnet|deploy|wallet|new|init|basecamp|spel|report|tui|test-node|completions)'; "$SCAFFOLD_BIN" doctor 2>&1 | grep -c 'lgs '`
+1. `"$SCAFFOLD_BIN" doctor 2>&1 | grep -cE 'logos-scaffold (setup|run|build|doctor|localnet|deploy|wallet|new|init|basecamp|spel|report|tui|test-node|completions)'; "$SCAFFOLD_BIN" doctor 2>&1 | grep -c 'lgs '`
    (anchored on a command: `doctor` also prints the cache root, whose default path
    `~/.cache/logos-scaffold` is not a hint)
-4. Quiet runs: `H3=$(mktemp -d)`, then
-   `script -qec "env -u CI HOME=$H3 LOGOS_SCAFFOLD_QUIET=1 LOGOS_SCAFFOLD_NO_AUTO_COMPLETIONS=1 ${SCAFFOLD_BIN%/*}/logos-scaffold --version" /dev/null`,
-   `script -qec "env -u CI HOME=$H3 LOGOS_SCAFFOLD_NO_AUTO_COMPLETIONS=1 ${SCAFFOLD_BIN%/*}/logos-scaffold -q --version" /dev/null`,
-   `ls -A "$H3/.cache/logos-scaffold" 2>/dev/null`, and finally
-   `script -qec "env -u CI HOME=$H3 LOGOS_SCAFFOLD_NO_AUTO_COMPLETIONS=1 ${SCAFFOLD_BIN%/*}/logos-scaffold --version" /dev/null`
 
 ### Success criteria
-- Step 1: the tip appears on the first run only.
-- Step 2 prints no tip and `ls` lists nothing.
-- Step 3: the first count is `0` (no `logos-scaffold <command>` hint, even on the default
-  cache root) and the second is non-zero.
-- Step 4: neither quiet run prints the tip, `ls` lists nothing (a quiet run does not use up
-  the tip), and the last, non-quiet run prints it once.
+- The first count is `0` (no `logos-scaffold <command>` hint, even on the default cache
+  root) and the second is non-zero.

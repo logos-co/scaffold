@@ -8,7 +8,6 @@ pub(crate) mod idl;
 pub(crate) mod init;
 pub(crate) mod localnet;
 pub(crate) mod new;
-pub(crate) mod onboarding;
 pub(crate) mod report;
 pub(crate) mod run;
 pub(crate) mod run_state;

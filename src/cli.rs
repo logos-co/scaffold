@@ -1279,9 +1279,6 @@ pub(crate) fn run(args: Vec<String>) -> DynResult<()> {
         .unwrap_or("logos-scaffold")
         .to_string();
 
-    let quiet_flag = args.iter().any(|a| a == "-q" || a == "--quiet");
-    crate::commands::onboarding::alias_tip(&bin_name, quiet_flag);
-
     if is_spel_help_request(&args, passthrough_start) {
         return print_spel_help(&bin_name);
     }
