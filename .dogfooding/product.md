@@ -29,7 +29,7 @@ capabilities are exposed as a typed Rust library under `logos_scaffold::api`.
   matching CLI command as a child process).
 - Wallet: `wallet list|topup|default set`, `wallet -- <raw wallet args>`.
 - spel passthrough: `spel -- <raw spel args>`.
-- Diagnostics: `doctor [--json]`, `report`, `completions <bash|zsh>`.
+- Diagnostics: `doctor [--json]`, `report`. Tab completion: `completions install`, `completions <bash|zsh|fish>`, and the automatic install on interactive runs.
 - Test nodes: `test-node pins|prepare|doctor|start|status|stop|run|tx|blocks|clock|account|proof|snapshot|state`.
 - Basecamp: `basecamp setup|modules|install|launch|develop|build|build-portable|run|paths|doctor|docs`.
 - AI skills shipped into every project: `skills/` → `.claude/skills/`, `.cursor/rules/`,
@@ -324,7 +324,7 @@ Everything after the first build on a cache root is seconds to a few minutes, wh
 the run plan keeps one cache root.
 
 ### Environment variables
-`LOGOS_SCAFFOLD_CACHE_ROOT`, `LOGOS_SCAFFOLD_WALLET_PASSWORD` (the project wallet's password;
+`LOGOS_SCAFFOLD_CACHE_ROOT`, `LOGOS_SCAFFOLD_NO_AUTO_COMPLETIONS`, `LOGOS_SCAFFOLD_WALLET_PASSWORD` (the project wallet's password;
 unset means an unencrypted dev wallet), `LOGOS_SCAFFOLD_QUIET`, `LOGOS_SCAFFOLD_PRINT_OUTPUT`,
 `RISC0_HOME` and `RISC0_DEV_MODE`.
 

@@ -54,7 +54,7 @@ Once a project exists on disk, also pull in the matching template / integration 
 | Modules | `basecamp docs` | Print canonical `docs/basecamp-module-requirements.md`. |
 | Diagnostics | `doctor [--json]` | Top-level health checks + actionable next steps. |
 | Diagnostics | `report [--out PATH] [--tail N]` | Sanitised `.tar.gz` diagnostics bundle. |
-| System | `completions <bash\|zsh>` | Print shell completion script (covers both `lgs` and `logos-scaffold`). |
+| System | `completions install`, `completions <bash\|zsh\|fish>` | Tab completion (both names). Interactive `lgs` runs install it automatically; `install` covers shells that need an rc line; `LOGOS_SCAFFOLD_NO_AUTO_COMPLETIONS=1` opts out. |
 | System | `help` / `<cmd> --help` | Help. Safe — `--help` does not create files. |
 
 ## First Success Path

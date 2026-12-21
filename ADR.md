@@ -926,3 +926,37 @@ next, so the pacing is gone.
   program's core crate (`spel generate-idl`, driven by `make idl`).
   `[framework].kind = "lez-framework"` projects are refused with a porting
   hint.
+
+## Tab Completion Installs Itself
+
+A completion script that people have to find, generate and wire into their
+shell by hand is one most of them never get. Scaffold therefore keeps it
+installed for them: an interactive `lgs` run (both stdin and stderr are
+terminals, `CI` unset) writes the script for `$SHELL` into a directory that
+shell already loads completions from, and rewrites it when the scaffold
+version changes.
+
+The boundary is what makes this acceptable to do unasked:
+
+- Only completion directories under `$HOME` are written, never an rc file and
+  never anything outside the user's home: bash-completion's user directory
+  (as bash-completion resolves it, `BASH_COMPLETION_USER_DIR` included),
+  fish's `completions`, oh-my-zsh's `completions`, or a writable zsh `fpath`
+  directory under `$HOME`. This holds as root too, where system completion
+  directories are writable: a container's unrelated `lgs --version` must not
+  install machine-wide. Writability is asked of the kernel (`access(2)`), not
+  probed by creating files.
+- A file without scaffold's version stamp is never overwritten.
+- It never fails or slows a command. A record in the user's cache names the
+  installed files (or that there is no automatic place), so the steady state
+  is one small file read plus a stamp check, with no `zsh` subprocess.
+- It is silent under `-q` / `LOGOS_SCAFFOLD_QUIET`, scripts, CI and pipes
+  never trigger it, and `LOGOS_SCAFFOLD_NO_AUTO_COMPLETIONS=1` turns it off.
+
+Where a shell has no such directory (zsh without oh-my-zsh, bash without the
+bash-completion package), `lgs` prints a one-time hint and
+`lgs completions install` takes over: it may use a shared directory the shell
+loads (Homebrew's `site-functions`) or add a single marked block to
+`~/.zshrc` or `~/.bashrc`, printing the paths first with `--dry-run`. Anything
+outside `$HOME` and any rc change is an explicit user action. Later runs keep
+the files `install` chose current, since the user chose them.

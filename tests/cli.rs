@@ -4503,10 +4503,96 @@ fn completions_zsh_output_is_syntax_clean() {
 #[test]
 fn completions_unsupported_shell_errors() {
     Command::new(assert_cmd::cargo::cargo_bin!("lgs"))
-        .args(["completions", "fish"])
+        .args(["completions", "powershell"])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("fish"));
+        .stderr(predicate::str::contains("powershell"));
+}
+
+#[test]
+fn completions_fish_covers_both_names() {
+    Command::new(assert_cmd::cargo::cargo_bin!("lgs"))
+        .args(["completions", "fish"])
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("complete -c lgs ")
+                .and(predicate::str::contains("complete -c logos-scaffold ")),
+        );
+}
+
+/// `completions install` writes to the shell's own auto-loaded directory, is
+/// safe to re-run, and `--dry-run` writes nothing.
+#[test]
+fn completions_install_writes_where_the_shell_looks_and_is_idempotent() {
+    let home = tempdir().expect("tempdir");
+    let lgs = || {
+        let mut c = Command::new(assert_cmd::cargo::cargo_bin!("lgs"));
+        c.env("HOME", home.path())
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env("SHELL", "/usr/bin/fish");
+        c
+    };
+    let file = home.path().join(".config/fish/completions/lgs.fish");
+
+    lgs()
+        .args(["completions", "install", "--dry-run"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(file.display().to_string()));
+    assert!(!file.exists(), "dry run must not write");
+
+    lgs()
+        .args(["completions", "install"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("fish completions installed"));
+    let text = fs::read_to_string(&file).expect("script written");
+    assert!(text.contains("complete -c lgs "), "{text}");
+    assert!(home
+        .path()
+        .join(".config/fish/completions/logos-scaffold.fish")
+        .is_file());
+
+    lgs()
+        .args(["completions", "install"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("already installed"));
+
+    lgs()
+        .args(["completions", "install", "--shell", "bash"])
+        .assert()
+        .success();
+    assert!(home
+        .path()
+        .join(".local/share/bash-completion/completions/lgs")
+        .is_file());
+}
+
+/// Without a terminal (scripts, CI, these tests) a normal command never
+/// touches the user's completion directories.
+#[test]
+fn non_interactive_runs_do_not_install_completions() {
+    let home = tempdir().expect("tempdir");
+    Command::new(assert_cmd::cargo::cargo_bin!("lgs"))
+        .env("HOME", home.path())
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("CI")
+        .env("SHELL", "/bin/bash")
+        .arg("--version")
+        .assert()
+        .success();
+    Command::new(assert_cmd::cargo::cargo_bin!("lgs"))
+        .env("HOME", home.path())
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("CI")
+        .env("SHELL", "/bin/bash")
+        .args(["completions", "bash"])
+        .assert()
+        .success();
+    assert!(!home.path().join(".local").exists());
 }
 
 #[test]
@@ -4778,7 +4864,7 @@ fn completions_zsh_registers_both_names_in_pristine_shell() {
     // system completion functions, then verify both names are registered
     // at compinit time — not deferred to first tab.
     let script = format!(
-        "fpath=({} /usr/share/zsh/*/functions); \
+        "fpath=({} $fpath); \
          autoload -Uz compinit && compinit -u -d {}/zcompdump; \
          print \"lgs=${{_comps[lgs]:-MISSING}}\"; \
          print \"logos-scaffold=${{_comps[logos-scaffold]:-MISSING}}\"",

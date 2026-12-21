@@ -122,16 +122,25 @@ cargo install --path .
 Either way you get two binaries on your PATH: `logos-scaffold` and the shorter
 alias `lgs`. They are functionally identical, so use whichever you prefer.
 
-### Shell completions
+### Tab completion
 
-`lgs completions <shell>` prints a completion script to stdout. The script
-completes both `lgs` and `logos-scaffold`. Per-shell install instructions live
-in the CLI help itself:
+Tab completion works without setup: the first time you run `lgs` in a
+terminal, it installs completions for your shell (bash, zsh or fish) in a
+directory under your home that the shell already loads them from, and
+refreshes them after every upgrade. Open a new terminal, type `lgs ` and press
+Tab.
+
+If your shell has no such place in your home (zsh without oh-my-zsh, for
+example), `lgs` says so once. Then run:
 
 ```bash
-lgs completions bash --help
-lgs completions zsh --help
+lgs completions install            # may use a shared dir (Homebrew) or add a block to ~/.zshrc / ~/.bashrc
+lgs completions install --dry-run  # show what it would change
 ```
+
+Set `LOGOS_SCAFFOLD_NO_AUTO_COMPLETIONS=1` to keep `lgs` from installing
+anything; `lgs completions <bash|zsh|fish>` prints the script to install it
+yourself. Completions cover both `lgs` and `logos-scaffold`.
 
 ## Everyday commands
 

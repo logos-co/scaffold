@@ -5,11 +5,11 @@ use anyhow::{anyhow, bail};
 use clap::{CommandFactory, Parser, Subcommand};
 
 use crate::cli_help::{
-    EXAMPLES_BUILD, EXAMPLES_COMPLETIONS, EXAMPLES_CREATE, EXAMPLES_DEPLOY, EXAMPLES_DOCTOR,
-    EXAMPLES_INIT, EXAMPLES_LOCALNET_LOGS, EXAMPLES_LOCALNET_RESET, EXAMPLES_LOCALNET_START,
-    EXAMPLES_LOCALNET_STATUS, EXAMPLES_LOCALNET_STOP, EXAMPLES_REPORT, EXAMPLES_ROOT,
-    EXAMPLES_SETUP, EXAMPLES_TUI, EXAMPLES_WALLET, EXAMPLES_WALLET_DEFAULT_SET,
-    EXAMPLES_WALLET_LIST, EXAMPLES_WALLET_TOPUP,
+    EXAMPLES_BUILD, EXAMPLES_COMPLETIONS, EXAMPLES_COMPLETIONS_INSTALL, EXAMPLES_CREATE,
+    EXAMPLES_DEPLOY, EXAMPLES_DOCTOR, EXAMPLES_INIT, EXAMPLES_LOCALNET_LOGS,
+    EXAMPLES_LOCALNET_RESET, EXAMPLES_LOCALNET_START, EXAMPLES_LOCALNET_STATUS,
+    EXAMPLES_LOCALNET_STOP, EXAMPLES_REPORT, EXAMPLES_ROOT, EXAMPLES_SETUP, EXAMPLES_TUI,
+    EXAMPLES_WALLET, EXAMPLES_WALLET_DEFAULT_SET, EXAMPLES_WALLET_LIST, EXAMPLES_WALLET_TOPUP,
 };
 use crate::commands::basecamp::{cmd_basecamp, BasecampAction};
 use crate::commands::build::cmd_build_shortcut;
@@ -132,9 +132,18 @@ enum Commands {
     )]
     Tui,
     #[command(
-        about = "Print a shell completion script to stdout",
-        long_about = "Print a shell completion script to stdout.\n\n\
-                      Run `lgs completions <shell> --help` for per-shell install instructions."
+        about = "Tab completion: installed automatically; `install` it, or print a script",
+        long_about = "Tab completion for `lgs` and `logos-scaffold`.\n\n\
+                      Running `lgs` in an interactive terminal installs (and, after an upgrade, \
+                      refreshes) the completion script for your shell in a directory under your \
+                      home that the shell already loads completions from, so usually there is \
+                      nothing to do: open a new terminal and press Tab. It never writes outside \
+                      your home; -q keeps it silent; LOGOS_SCAFFOLD_NO_AUTO_COMPLETIONS=1 turns \
+                      it off.\n\n\
+                      `lgs completions install` does it on demand where that is not enough: it may \
+                      use a shared directory the shell loads (Homebrew's zsh site-functions), or \
+                      add one marked block to ~/.zshrc or ~/.bashrc.\n\n\
+                      `lgs completions <bash|zsh|fish>` prints the script, to install it yourself."
     )]
     #[command(after_long_help = EXAMPLES_COMPLETIONS)]
     Completions(CompletionsArgs),
@@ -221,6 +230,49 @@ enum CompletionsShell {
                       Then add `lgs` to the `plugins=(...)` array in ~/.zshrc and reload the shell."
     )]
     Zsh,
+    #[command(
+        about = "Print fish completion script to stdout",
+        long_about = "Print fish completion scripts to stdout: one for `lgs`, then one for \
+                      `logos-scaffold`.\n\n\
+                      fish loads completions per command name, so the easy way is \
+                      `lgs completions install --shell fish`, which writes both files to \
+                      ~/.config/fish/completions/. Saved as a single lgs.fish, the \
+                      `logos-scaffold` completions only load after you have completed `lgs` once \
+                      in that shell."
+    )]
+    Fish,
+    #[command(
+        about = "Install Tab completion for your shell (bash, zsh or fish)",
+        long_about = "Install Tab completion for your shell, detected from $SHELL unless \
+                      `--shell` says otherwise.\n\n\
+                      The script goes where the shell already loads completions from \
+                      (bash-completion's user directory, honouring BASH_COMPLETION_USER_DIR; \
+                      ~/.config/fish/completions; oh-my-zsh's completions or the first writable \
+                      zsh fpath directory, which may be shared, e.g. Homebrew's \
+                      site-functions). Only when there is no such place does it also add a \
+                      marked block to ~/.zshrc (fpath + compinit) or ~/.bashrc (source the \
+                      script). The paths are printed; --dry-run shows them first. Safe to re-run; \
+                      later `lgs` runs keep these files current.",
+        after_long_help = EXAMPLES_COMPLETIONS_INSTALL
+    )]
+    Install(CompletionsInstallArgs),
+}
+
+#[derive(Debug, clap::Args)]
+struct CompletionsInstallArgs {
+    /// Shell to install for (default: from $SHELL)
+    #[arg(long, value_enum)]
+    shell: Option<InstallShell>,
+    /// Show what would be written, change nothing
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum InstallShell {
+    Bash,
+    Zsh,
+    Fish,
 }
 
 #[derive(Debug, clap::Args)]
@@ -1240,6 +1292,9 @@ pub(crate) fn run(args: Vec<String>) -> DynResult<()> {
         Err(err) => match err.kind() {
             clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion => {
                 print!("{err}");
+                // `lgs --help` is often the first thing a newcomer runs.
+                let quiet = args.iter().any(|a| a == "-q" || a == "--quiet");
+                crate::commands::completions::auto_install(quiet);
                 return Ok(());
             }
             _ => {
@@ -1254,6 +1309,15 @@ pub(crate) fn run(args: Vec<String>) -> DynResult<()> {
 
     if cli.quiet {
         set_command_echo(false);
+    }
+
+    // Interactive runs keep Tab completion installed and current (see
+    // `commands::completions`); never for the completions command itself.
+    if !matches!(
+        cli.command,
+        Some(Commands::Completions(_)) | Some(Commands::SelfTest(_))
+    ) {
+        crate::commands::completions::auto_install(cli.quiet);
     }
 
     match cli.command {
@@ -1569,13 +1633,19 @@ pub(crate) fn run(args: Vec<String>) -> DynResult<()> {
         }
         Some(Commands::Report(args)) => cmd_report(args.out, args.tail),
         Some(Commands::Tui) => crate::tui::cmd_tui(),
-        Some(Commands::Completions(args)) => {
-            let shell = match args.shell {
-                CompletionsShell::Bash => clap_complete::Shell::Bash,
-                CompletionsShell::Zsh => clap_complete::Shell::Zsh,
-            };
-            cmd_completions(shell)
-        }
+        Some(Commands::Completions(args)) => match args.shell {
+            CompletionsShell::Bash => cmd_completions(clap_complete::Shell::Bash),
+            CompletionsShell::Zsh => cmd_completions(clap_complete::Shell::Zsh),
+            CompletionsShell::Fish => cmd_completions(clap_complete::Shell::Fish),
+            CompletionsShell::Install(a) => crate::commands::completions::cmd_install(
+                a.shell.map(|s| match s {
+                    InstallShell::Bash => clap_complete::Shell::Bash,
+                    InstallShell::Zsh => clap_complete::Shell::Zsh,
+                    InstallShell::Fish => clap_complete::Shell::Fish,
+                }),
+                a.dry_run,
+            ),
+        },
         Some(Commands::Init(args)) => cmd_init(&bin_name, args.dry_run, args.no_backup),
         Some(Commands::Help(args)) => print_help(&bin_name, &args.command),
         Some(Commands::SelfTest(args)) => match args.command {
