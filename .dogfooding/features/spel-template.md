@@ -102,7 +102,8 @@ from outside the project. `--guest` is rejected with `build idl`. In a default-t
 project `build idl` fails with ``\`build idl\` only applies to \`spel\` projects``.
 
 ### Preconditions
-SPEL-001. No Docker needed. The first `build idl` compiles the core crate (minutes).
+SPEL-001. No Docker needed. `spel generate-idl` reads the core crate's `#[message]`/`#[state]`
+markers from source and compiles nothing, so it takes about a second.
 
 ### Steps
 1. `"$SCAFFOLD_BIN" build idl | tee /tmp/idl.out; jq -e '.messages' ./*-idl.json > /dev/null; ls -d idl; grep -c '^{' /tmp/idl.out`
@@ -133,7 +134,8 @@ wallet passthrough command failed`; only `deploy` and `topup` add the sequencer-
 hint (DEPLOY-006, WALLET-004).
 
 ### Preconditions
-SPEL-002 with localnet running.
+SPEL-002 with localnet running, and the project's default account funded
+(`"$SCAFFOLD_BIN" wallet topup`): deploys are paid by it (see [Deploy](deploy.md)).
 
 ### Steps
 1. `"$SCAFFOLD_BIN" deploy; grep address spel.toml`
