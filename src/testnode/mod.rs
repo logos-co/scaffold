@@ -83,7 +83,9 @@ pub struct TestNodeConfig {
     /// RPC port selection (default: auto).
     pub port: PortSelection,
     /// Runtime directory override. Default: a fresh directory under
-    /// `<project>/.scaffold/test-nodes/`.
+    /// `<project>/.scaffold/test-nodes/`. Must be empty or not exist yet:
+    /// `TestNode::start` returns an error for a directory that holds anything,
+    /// whatever `preserve_work_dir` is, because the node may delete it.
     pub work_dir: Option<PathBuf>,
     /// Keep the runtime directory on stop/cleanup instead of deleting it.
     pub preserve_work_dir: bool,
@@ -627,12 +629,13 @@ fn ensure_work_dir_empty(dir: &Path) -> DynResult<()> {
     }
     let mut entries =
         fs::read_dir(dir).with_context(|| format!("read work dir {}", dir.display()))?;
-    if entries.next().is_some() {
+    if let Some(entry) = entries.next() {
+        let entry = entry.with_context(|| format!("read work dir {}", dir.display()))?;
         bail!(
-            "work dir {} is not empty. A test node deletes its work dir when start fails \
-             and on stop (unless --preserve-work-dir is passed), so pass an empty or new \
-             directory.",
-            dir.display()
+            "work dir {} is not empty (found {}). The node takes over its work dir and \
+             may delete it, so pass an empty or new directory.",
+            dir.display(),
+            entry.file_name().to_string_lossy()
         );
     }
     Ok(())
@@ -1124,12 +1127,19 @@ mod tests {
         fs::write(&file, "{}").unwrap();
         let err = ensure_work_dir_empty(temp.path()).unwrap_err();
         assert!(err.to_string().contains("is not empty"), "{err}");
+        assert!(err.to_string().contains("found important.json"), "{err}");
         assert!(file.exists());
 
         let nested = tempdir().unwrap();
         fs::create_dir(nested.path().join("fixtures")).unwrap();
         let err = ensure_work_dir_empty(nested.path()).unwrap_err();
         assert!(err.to_string().contains("is not empty"), "{err}");
+
+        // A dotfile alone: `ls` shows the dir as empty, so the message names it.
+        let hidden = tempdir().unwrap();
+        fs::write(hidden.path().join(".gitkeep"), "").unwrap();
+        let err = ensure_work_dir_empty(hidden.path()).unwrap_err();
+        assert!(err.to_string().contains("found .gitkeep"), "{err}");
     }
 
     #[test]
