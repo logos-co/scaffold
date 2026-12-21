@@ -148,9 +148,16 @@ terminal. A CREATE-001 project for step 3.
    `"$SCAFFOLD_BIN" doctor 2>&1 | grep -cE 'logos-scaffold (setup|run|build|doctor|localnet|deploy|wallet|new|init|basecamp|spel|report|tui|test-node|completions)'; "$SCAFFOLD_BIN" doctor 2>&1 | grep -c 'lgs '`
    (anchored on a command: `doctor` also prints the cache root, whose default path
    `~/.cache/logos-scaffold` is not a hint)
+4. Quiet runs: `H3=$(mktemp -d)`, then
+   `script -qec "env -u CI HOME=$H3 LOGOS_SCAFFOLD_QUIET=1 LOGOS_SCAFFOLD_NO_AUTO_COMPLETIONS=1 ${SCAFFOLD_BIN%/*}/logos-scaffold --version" /dev/null`,
+   `script -qec "env -u CI HOME=$H3 LOGOS_SCAFFOLD_NO_AUTO_COMPLETIONS=1 ${SCAFFOLD_BIN%/*}/logos-scaffold -q --version" /dev/null`,
+   `ls -A "$H3/.cache/logos-scaffold" 2>/dev/null`, and finally
+   `script -qec "env -u CI HOME=$H3 LOGOS_SCAFFOLD_NO_AUTO_COMPLETIONS=1 ${SCAFFOLD_BIN%/*}/logos-scaffold --version" /dev/null`
 
 ### Success criteria
 - Step 1: the tip appears on the first run only.
 - Step 2 prints no tip and `ls` lists nothing.
 - Step 3: the first count is `0` (no `logos-scaffold <command>` hint, even on the default
   cache root) and the second is non-zero.
+- Step 4: neither quiet run prints the tip, `ls` lists nothing (a quiet run does not use up
+  the tip), and the last, non-quiet run prints it once.

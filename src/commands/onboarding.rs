@@ -43,13 +43,21 @@ fn cache_dir() -> Option<PathBuf> {
 /// non-quiet run).
 pub(crate) fn alias_tip(bin_name: &str, quiet: bool) {
     let quiet = quiet || !crate::process::command_echo_enabled();
-    if bin_name == "logos-scaffold" && !quiet && interactive() {
+    // `interactive()` last: it is only consulted (and the marker only
+    // touched) when the tip is otherwise due, so a quiet run leaves the
+    // marker alone and the tip waits for a non-quiet one.
+    if tip_due(bin_name, quiet) && interactive() {
         say_once(
             "lgs-tip",
             "tip: `lgs` is the short name for `logos-scaffold` (same command, installed \
              alongside it): `lgs run`, `lgs doctor`, …",
         );
     }
+}
+
+/// The tip is for the long name only, and never in quiet mode.
+fn tip_due(bin_name: &str, quiet: bool) -> bool {
+    bin_name == "logos-scaffold" && !quiet
 }
 
 #[cfg(test)]
@@ -77,5 +85,16 @@ mod tests {
         let blocked = dir.path().join("logos-scaffold");
         fs::write(&blocked, b"").unwrap();
         assert!(!first_time(&blocked, "lgs-tip"));
+    }
+
+    #[test]
+    fn the_tip_is_due_only_for_the_long_name_and_never_when_quiet() {
+        assert!(tip_due("logos-scaffold", false));
+        assert!(
+            !tip_due("logos-scaffold", true),
+            "-q / LOGOS_SCAFFOLD_QUIET silences it"
+        );
+        assert!(!tip_due("lgs", false), "`lgs` users already know");
+        assert!(!tip_due("lgs", true));
     }
 }
