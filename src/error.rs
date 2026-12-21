@@ -61,7 +61,7 @@ impl BlockTimingValidationError {
 
 #[derive(Debug, Error)]
 pub(crate) enum LocalnetError {
-    #[error("missing sequencer binary at {path}; run `logos-scaffold setup`")]
+    #[error("missing sequencer binary at {path}; run `lgs setup`")]
     MissingSequencerBinary { path: String },
 
     // Both start failures carry a next step for the same reason: the log tail
@@ -74,16 +74,16 @@ pub(crate) enum LocalnetError {
     // state, ownership), so it leads.
     #[error(
         "sequencer process exited before becoming ready (pid={pid})\nlast logs:\n{log_tail}\n\
-         Next: run `logos-scaffold localnet status` to check for a foreign listener or stale \
-         state on the port, then `logos-scaffold localnet logs --tail 200` for startup errors."
+         Next: run `lgs localnet status` to check for a foreign listener or stale \
+         state on the port, then `lgs localnet logs --tail 200` for startup errors."
     )]
     ExitedBeforeReady { pid: u32, log_tail: String },
 
     #[error(
         "localnet start timed out: the sequencer (pid={pid}) neither served RPC nor logged \
          anything for {timeout_sec}s\nlast logs:\n{log_tail}\n\
-         Next: run `logos-scaffold localnet status` to check for a foreign listener or stale \
-         state on the port, then `logos-scaffold localnet logs --tail 200` for startup errors. \
+         Next: run `lgs localnet status` to check for a foreign listener or stale \
+         state on the port, then `lgs localnet logs --tail 200` for startup errors. \
          Raise `--timeout-sec` if the sequencer is merely slow to bind."
     )]
     StartTimeout {
@@ -101,7 +101,7 @@ pub(crate) enum LocalnetError {
     #[error(
         "sequencer did not exit within {timeout_sec}s of TERM (pid={pid}).\n\
          localnet state file preserved; the process may be ignoring TERM. \
-         Try `kill -9 {pid}` and retry `logos-scaffold localnet stop`."
+         Try `kill -9 {pid}` and retry `lgs localnet stop`."
     )]
     StopTimeout { pid: u32, timeout_sec: u64 },
 }
@@ -110,15 +110,15 @@ pub(crate) enum LocalnetError {
 pub(crate) enum ResetError {
     #[error(
         "cannot reset: foreign listener on {addr}{}\n\
-         Stop the external process before running `logos-scaffold localnet reset`.",
+         Stop the external process before running `lgs localnet reset`.",
         pid.map(|p| format!(" (pid={p})")).unwrap_or_default()
     )]
     ForeignListener { addr: String, pid: Option<u32> },
 
     #[error(
         "sequencer started but is not producing blocks after {timeout_sec}s.\n\
-         Check `logos-scaffold localnet logs --tail 200` for errors.\n\
-         Run `logos-scaffold localnet status` for diagnostics."
+         Check `lgs localnet logs --tail 200` for errors.\n\
+         Run `lgs localnet status` for diagnostics."
     )]
     BlocksNotProduced { timeout_sec: u64 },
 

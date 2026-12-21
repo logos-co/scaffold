@@ -151,7 +151,7 @@ const BASECAMP_MODULE_REQUIREMENTS_DOC: &str =
 /// rules — error hints, help breadcrumbs, doctor output. Keep it short and
 /// consistent so agents can pattern-match.
 pub(crate) const COMPAT_DOCS_BREADCRUMB: &str =
-    "See `logos-scaffold basecamp docs` for project compatibility rules.";
+    "See `lgs basecamp docs` for project compatibility rules.";
 
 fn cmd_basecamp_docs() -> DynResult<()> {
     print!("{BASECAMP_MODULE_REQUIREMENTS_DOC}");
@@ -337,7 +337,7 @@ fn load_setup_state(project: &Project) -> DynResult<BasecampState> {
         || !Path::new(&state.basecamp_bin).exists()
         || !Path::new(&state.lgpm_bin).exists()
     {
-        bail!("basecamp not set up yet; run: logos-scaffold basecamp setup");
+        bail!("basecamp not set up yet; run: lgs basecamp setup");
     }
     if let Some((_, stale)) = stale_setup(project, &state) {
         bail!("{stale}");
@@ -362,7 +362,7 @@ fn stale_setup(project: &Project, state: &BasecampState) -> Option<(&'static str
         (!built.is_empty() && built != configured).then(|| {
             let message = format!(
                 "{label} was set up for pin {built} but scaffold.toml now pins {configured}; \
-                 run: logos-scaffold basecamp setup"
+                 run: lgs basecamp setup"
             );
             (label, message)
         })
@@ -549,7 +549,7 @@ fn cmd_basecamp_launch(
     // profile. An empty capture set would make that replay a silent no-op, so
     // the profile would come up with zero modules. Fail fast with a hint.
     if total_captured_modules(&project) == 0 {
-        bail!("no modules captured — run `logos-scaffold basecamp modules` before launching.");
+        bail!("no modules captured — run `lgs basecamp modules` before launching.");
     }
 
     // Same fail-fast reasoning as the bail above: prepare the runtime dir
@@ -631,7 +631,7 @@ fn cmd_basecamp_launch(
             println!(
                 "launch: profile {profile} has {module_count} module(s); \
                  {} missing {expected} variant ({}); \
-                 run `logos-scaffold doctor` for details — basecamp won't load these plugins.",
+                 run `lgs doctor` for details — basecamp won't load these plugins.",
                 issues.len(),
                 names.join(", ")
             );
@@ -1171,7 +1171,7 @@ fn captured_module<'a>(project: &'a Project, module: &str) -> DynResult<&'a Modu
         };
         anyhow!(
             "no module `{module}` in scaffold.toml [modules] (known: {known}). \
-             Capture project sources with `logos-scaffold basecamp modules`."
+             Capture project sources with `lgs basecamp modules`."
         )
     })
 }
@@ -3133,7 +3133,7 @@ fn lgpm_install_hint(err: &anyhow::Error) -> Option<String> {
         // Only reachable with a hand-pinned old `lgpm`.
         return Some(
             "this `.lgx` carries a root entry the pinned `lgpm` does not know — it was built \
-             by newer module tooling than the installer. Run `logos-scaffold basecamp doctor` \
+             by newer module tooling than the installer. Run `lgs basecamp doctor` \
              and move `[repos.basecamp]` / `[repos.lgpm]` back to scaffold's default pin set."
                 .to_string(),
         );
@@ -3432,7 +3432,7 @@ pub(crate) fn compute_module_drift(project: &Project) -> DynResult<ModuleDriftRe
 /// check, module-set drift) and prints/serializes it via the shared doctor
 /// formatting helpers.
 ///
-/// Intentionally separate from top-level `logos-scaffold doctor` so basecamp
+/// Intentionally separate from top-level `lgs doctor` so basecamp
 /// remains a self-contained subcommand surface.
 fn cmd_basecamp_doctor(project: Project, as_json: bool) -> DynResult<()> {
     use crate::commands::doctor::{finalize_report, print_report};
@@ -3454,7 +3454,7 @@ fn cmd_basecamp_doctor(project: Project, as_json: bool) -> DynResult<()> {
             status: CheckStatus::Warn,
             name: "basecamp state".to_string(),
             detail: "not set up yet (no basecamp.state)".to_string(),
-            remediation: Some("run `logos-scaffold basecamp setup`".to_string()),
+            remediation: Some("run `lgs basecamp setup`".to_string()),
         });
     }
 
@@ -3499,7 +3499,7 @@ fn push_basecamp_doctor_rows(project: &Project, rows: &mut Vec<crate::model::Che
             status: CheckStatus::Warn,
             name: format!("{component} build pin"),
             detail: stale,
-            remediation: Some("run `logos-scaffold basecamp setup`".to_string()),
+            remediation: Some("run `lgs basecamp setup`".to_string()),
         });
     }
     for (label, recorded) in [
@@ -3511,7 +3511,7 @@ fn push_basecamp_doctor_rows(project: &Project, rows: &mut Vec<crate::model::Che
                 status: CheckStatus::Fail,
                 name: label.to_string(),
                 detail: "not recorded in .scaffold/state/basecamp.state".to_string(),
-                remediation: Some("run `logos-scaffold basecamp setup`".to_string()),
+                remediation: Some("run `lgs basecamp setup`".to_string()),
             });
         } else if Path::new(recorded).exists() {
             rows.push(CheckRow {
@@ -3525,7 +3525,7 @@ fn push_basecamp_doctor_rows(project: &Project, rows: &mut Vec<crate::model::Che
                 status: CheckStatus::Fail,
                 name: label.to_string(),
                 detail: format!("recorded at {recorded} but the path is missing"),
-                remediation: Some("run `logos-scaffold basecamp setup` to rebuild it".to_string()),
+                remediation: Some("run `lgs basecamp setup` to rebuild it".to_string()),
             });
         }
     }
@@ -3544,7 +3544,7 @@ fn push_basecamp_doctor_rows(project: &Project, rows: &mut Vec<crate::model::Che
                 status: CheckStatus::Fail,
                 name: format!("basecamp profile {profile}"),
                 detail: format!("missing {}", profile_dir.display()),
-                remediation: Some("run `logos-scaffold basecamp setup`".to_string()),
+                remediation: Some("run `lgs basecamp setup`".to_string()),
             });
         }
     }
@@ -3653,9 +3653,7 @@ fn push_basecamp_doctor_rows(project: &Project, rows: &mut Vec<crate::model::Che
                     "discovered `{}` but not captured in basecamp.state",
                     flake_ref(src)
                 ),
-                remediation: Some(
-                    "run `logos-scaffold basecamp modules` to refresh capture".to_string(),
-                ),
+                remediation: Some("run `lgs basecamp modules` to refresh capture".to_string()),
             });
         }
     }
@@ -3734,7 +3732,7 @@ fn describe_pin_set(
                      split pair can install modules the app then cannot read. Set both \
                      `[repos.basecamp].pin` and `[repos.lgpm].pin` to one release's set (the \
                      scaffold defaults are `{DEFAULT_BASECAMP_PIN}` and `{DEFAULT_LGPM_PIN}`), \
-                     then re-run `logos-scaffold basecamp setup`."
+                     then re-run `lgs basecamp setup`."
                 )),
             )
         }

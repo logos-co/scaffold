@@ -23,6 +23,11 @@ scenarios:
     priority: P2
     provenance: inferred
     source: user 2026-11-13
+  - id: CLI-009
+    title: Help and hints name the short `lgs`
+    priority: P2
+    provenance: confirmed
+    source: user 2026-12-17
 retired: [CLI-002, CLI-004, CLI-005, CLI-007]
 ---
 
@@ -35,7 +40,8 @@ Related: [Diagnostics](diagnostics.md), [Project creation](project-creation.md).
 ## CLI-001 — Help, version and unknown commands
 
 ### Expected
-`--help`, `help` and a bare invocation print the same usage. `help <command>` prints exactly
+`--help`, `help` and a bare invocation print the same usage, which opens by saying `lgs` is
+the short name for `logos-scaffold`. `help <command>` prints exactly
 what `<command> --help` prints. `--version` matches `Cargo.toml` under both binary names.
 Every top-level command answers `--help` with exit 0 and touches nothing on disk, including
 `new`/`create` (no `--help/` directory) and `spel`, which scaffold intercepts before the
@@ -54,6 +60,8 @@ None. Step 3 makes its own empty directory.
 
 ### Success criteria
 - Step 1 prints the same version three times.
+- Step 2's `--help` output has the line ``\`lgs\` is the short name for \`logos-scaffold\```
+  above `Usage:`.
 - Every `diff` in step 2 prints nothing, and `help test-node start` shows
   `Usage: logos-scaffold test-node start`.
 - Step 3: every command exits 0 and `ls -A` prints nothing. `examples=0` appears only for
@@ -117,3 +125,24 @@ Bash (`PIPESTATUS`). A project with BUILD-001 done for step 2.
 - Steps 1 and 2: every status is 141 or 0 (0 when the whole output fit in the pipe before
   `head` exited), never 101 or 1, and every `stderr=[...]` is empty.
 - Step 3: every status is 141 or 1 (1 when the error fit in the pipe), never 101.
+
+## CLI-009 — Help and hints name the short `lgs`
+
+### Expected
+Someone who installed `logos-scaffold` learns about `lgs` from the CLI itself: `--help` opens
+by saying `lgs` is the short name (CLI-001), `lgs new` ends with `lgs` next steps (CREATE-001),
+and every hint, remediation and next step the CLI prints names `lgs` (`Run \`lgs setup\``,
+`lgs localnet start`, …), whichever name was typed. Only the outside-a-project and `init`
+hints follow the invoked name.
+
+### Preconditions
+A CREATE-001 project, with localnet stopped so `doctor` has hints to print.
+
+### Steps
+1. `"$SCAFFOLD_BIN" doctor 2>&1 | grep -cE 'logos-scaffold (setup|run|build|doctor|localnet|deploy|wallet|new|init|basecamp|spel|report|tui|test-node|completions)'; "$SCAFFOLD_BIN" doctor 2>&1 | grep -c 'lgs '`
+   (anchored on a command: `doctor` also prints the cache root, whose default path
+   `~/.cache/logos-scaffold` is not a hint)
+
+### Success criteria
+- The first count is `0` (no `logos-scaffold <command>` hint, even on the default cache
+  root) and the second is non-zero.

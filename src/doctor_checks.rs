@@ -185,10 +185,10 @@ fn container_runtime_row(
             };
             let remediation = match remote_var {
                 Some(var) => format!(
-                    "`{var}` is set, so {name} talks to a remote daemon that is down or unreachable: fix that connection, or unset `{var}` to use the local daemon, then re-run `logos-scaffold doctor`"
+                    "`{var}` is set, so {name} talks to a remote daemon that is down or unreachable: fix that connection, or unset `{var}` to use the local daemon, then re-run `lgs doctor`"
                 ),
                 None => format!(
-                    "Start the {name} daemon (e.g. `sudo systemctl start {name}`) and re-run `logos-scaffold doctor`"
+                    "Start the {name} daemon (e.g. `sudo systemctl start {name}`) and re-run `lgs doctor`"
                 ),
             };
             return CheckRow {
@@ -348,7 +348,7 @@ pub(crate) fn check_repo(name: &str, path: &Path, pin: &str) -> CheckRow {
             status: CheckStatus::Fail,
             name: format!("repo {name}"),
             detail: format!("missing {}", path.display()),
-            remediation: Some("Run `logos-scaffold setup`".to_string()),
+            remediation: Some("Run `lgs setup`".to_string()),
         };
     }
 
@@ -375,7 +375,7 @@ pub(crate) fn check_repo(name: &str, path: &Path, pin: &str) -> CheckRow {
                 name: format!("repo {name}"),
                 detail,
                 remediation: if status == CheckStatus::Fail {
-                    Some("Run `logos-scaffold setup`".to_string())
+                    Some("Run `lgs setup`".to_string())
                 } else {
                     None
                 },

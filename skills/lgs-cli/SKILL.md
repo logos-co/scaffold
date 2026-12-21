@@ -3,9 +3,9 @@ name: lgs-cli
 description: Use for the `lgs` / `logos-scaffold` CLI as a whole — bootstrap a project, run setup/build/deploy/localnet/wallet/doctor/report, diagnose CLI errors, or adopt scaffold in an existing project. Covers the full CLI surface, the `.scaffold/` state layout, and error → recovery patterns. Entry point that routes into `lez-template`, `spel-template`, or `basecamp` once project context is identified.
 ---
 
-# Using `logos-scaffold`
+# Using `lgs` (`logos-scaffold`)
 
-`logos-scaffold` (alias `lgs` — functionally identical) is a Rust CLI for bootstrapping LEZ (Logos Execution Zone) `program_deployment` projects in standalone mode. This skill is the entry point any time the user asks Claude to use scaffold itself — either to create / drive a project, or to recover from a failure.
+`lgs` is the short name of `logos-scaffold`: one command installed under both names. Write `lgs` in commands you run or suggest; its docs, `--help` and hints all do. It is a Rust CLI for bootstrapping LEZ (Logos Execution Zone) `program_deployment` projects in standalone mode. This skill is the entry point any time the user asks Claude to use scaffold itself — either to create / drive a project, or to recover from a failure.
 
 ## When to Use
 
