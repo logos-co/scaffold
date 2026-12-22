@@ -616,8 +616,8 @@ fn allocate_work_dir(project_root: &Path) -> DynResult<PathBuf> {
     )
 }
 
-/// A caller-supplied work dir must be empty: the node deletes it on a failed start
-/// and on stop (unless `preserve_work_dir`), so it must not hold anything else.
+/// A caller-supplied work dir must be empty or new, whatever `preserve_work_dir`
+/// is: the node takes the directory over and may delete it.
 fn ensure_work_dir_empty(dir: &Path) -> DynResult<()> {
     if dir.join(NODE_META_FILE).exists() {
         bail!(
