@@ -19,6 +19,44 @@ use logos_scaffold::api::Project;
 use tempfile::tempdir;
 
 #[test]
+fn api_start_refuses_a_non_empty_work_dir_and_leaves_it_untouched() {
+    // preserve_work_dir does not make a non-empty directory acceptable.
+    for preserve_work_dir in [false, true] {
+        let temp = tempdir().expect("tempdir");
+        setup_test_node_project(temp.path());
+        let project = Project::open(temp.path()).expect("open project");
+        let work_dir = temp.path().join("fixtures");
+        fs::create_dir_all(&work_dir).expect("create work dir");
+        let precious = work_dir.join("important.json");
+        fs::write(&precious, "keep").expect("write file");
+        let config = TestNodeConfig {
+            work_dir: Some(work_dir.clone()),
+            preserve_work_dir,
+            timeout_sec: 5,
+            ..TestNodeConfig::default()
+        };
+
+        let err = match TestNode::start(&project, &config) {
+            Ok(node) => {
+                node.stop().expect("stop test node");
+                panic!(
+                    "start accepted a non-empty work dir (preserve_work_dir={preserve_work_dir})"
+                );
+            }
+            Err(err) => err,
+        };
+
+        assert!(err.to_string().contains("is not empty"), "{err}");
+        assert!(
+            work_dir.is_dir(),
+            "work dir was removed (preserve_work_dir={preserve_work_dir})"
+        );
+        assert_eq!(fs::read_to_string(&precious).expect("read file"), "keep");
+        assert!(!work_dir.join("node.json").exists(), "a node was started");
+    }
+}
+
+#[test]
 fn api_start_with_block_timing_patches_runtime_config() {
     let temp = tempdir().expect("tempdir");
     setup_test_node_project(temp.path());

@@ -1325,6 +1325,74 @@ fn test_node_start_accepts_a_relative_project_path() {
 
 #[cfg(unix)]
 #[test]
+fn test_node_start_refuses_a_non_empty_work_dir_and_leaves_it_untouched() {
+    let temp = tempdir().expect("tempdir");
+    let project_root = temp.path();
+    setup_test_node_project(project_root);
+
+    let work_dir = project_root.join("fixtures");
+    fs::create_dir_all(&work_dir).expect("create work dir");
+    let precious = work_dir.join("important.json");
+    fs::write(&precious, "{\"keep\":true}").expect("write file");
+
+    Command::new(assert_cmd::cargo::cargo_bin!("logos-scaffold"))
+        .current_dir(project_root)
+        .args(["test-node", "start", "--work-dir"])
+        .arg(&work_dir)
+        .args(["--timeout-sec", "5"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "is not empty (found important.json)",
+        ));
+
+    assert!(work_dir.is_dir(), "work dir was removed");
+    assert_eq!(
+        fs::read_to_string(&precious).expect("read file"),
+        "{\"keep\":true}"
+    );
+    assert!(!work_dir.join("node.json").exists(), "a node was started");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_node_start_accepts_an_existing_empty_work_dir() {
+    let temp = tempdir().expect("tempdir");
+    let project_root = temp.path();
+    setup_test_node_project(project_root);
+
+    let work_dir = project_root.join("empty-work-dir");
+    fs::create_dir_all(&work_dir).expect("create work dir");
+
+    let out = Command::new(assert_cmd::cargo::cargo_bin!("logos-scaffold"))
+        .current_dir(project_root)
+        .args(["test-node", "start", "--work-dir"])
+        .arg(&work_dir)
+        .args(["--timeout-sec", "5", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let started: serde_json::Value = serde_json::from_slice(&out).expect("start json");
+    let state_dir = PathBuf::from(started["state_dir"].as_str().expect("state_dir"));
+    assert_eq!(
+        state_dir.canonicalize().expect("state dir exists"),
+        work_dir.canonicalize().expect("work dir exists")
+    );
+    assert!(work_dir.join("node.json").exists(), "no node was started");
+
+    Command::new(assert_cmd::cargo::cargo_bin!("logos-scaffold"))
+        .current_dir(project_root)
+        .args(["test-node", "stop", "--node"])
+        .arg(&state_dir)
+        .assert()
+        .success();
+    assert!(!work_dir.exists(), "stop should remove the work dir");
+}
+
+#[cfg(unix)]
+#[test]
 fn test_node_start_preserves_block_timing_without_flags() {
     let temp = tempdir().expect("tempdir");
     let fixtures = setup_test_node_project(temp.path());

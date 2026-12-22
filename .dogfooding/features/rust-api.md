@@ -145,7 +145,8 @@ The library streams `$ <command>` echoes and the child's own output to the host 
 `TestNode::start(&project, &TestNodeConfig::default())` returns once an isolated node is
 healthy, on its own port. `node.client()` is a `TestNodeClient` for it, `node.status()`
 reports it healthy and running, and `node.stop()` stops it and removes its runtime
-directory. Dropping the handle without `detach()` cleans up too.
+directory. Dropping the handle without `detach()` cleans up too. A `work_dir` that already
+holds files is refused with an error before any node starts, and is left as it was.
 
 ### Preconditions
 API-001's crate and TNODE-002 (sequencer built, r0vm provisioned) for the same project.

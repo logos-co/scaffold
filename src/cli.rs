@@ -864,7 +864,9 @@ struct TestNodeStartArgs {
     /// RPC port. 0 (the default) picks an unused localhost port.
     #[arg(long, default_value_t = 0)]
     port: u16,
-    /// Runtime directory for this node (default: .scaffold/test-nodes/<id>).
+    /// Runtime directory for this node (default: .scaffold/test-nodes/<id>). Must be
+    /// empty or not exist yet, even with --preserve-work-dir: the node takes it
+    /// over and may delete it.
     #[arg(long, value_name = "DIR")]
     work_dir: Option<PathBuf>,
     /// Keep the runtime directory when the node is stopped.
